@@ -2,6 +2,14 @@
 
 A simple password tracking utility that stores hashed passwords and maintains change history.
 
+## Installation
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+# No external dependencies required
+```
+
 ## Features
 
 - SHA-256 password hashing
