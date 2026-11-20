@@ -1,5 +1,8 @@
 # Password Manager
 
+[![Tests](https://github.com/sbj-ee/PasswordManager/actions/workflows/tests.yml/badge.svg)](https://github.com/sbj-ee/PasswordManager/actions/workflows/tests.yml)
+[![Secret Detection](https://github.com/sbj-ee/PasswordManager/actions/workflows/detect-secrets.yml/badge.svg)](https://github.com/sbj-ee/PasswordManager/actions/workflows/detect-secrets.yml)
+
 Detects when a service account's password has been rotated in Delinea Secret
 Server.
 
@@ -112,3 +115,16 @@ pytest
 
 Tests use temporary state files and mock Secret Server; no network access or
 `.env` is needed.
+
+## Continuous integration
+
+Two GitHub Actions workflows run on every push and pull request to `main`:
+
+| Workflow | File | What it does |
+|----------|------|--------------|
+| Tests | `.github/workflows/tests.yml` | Installs `requirements-dev.txt` on Python 3.14 and runs `pytest -v` |
+| Secret Detection | `.github/workflows/detect-secrets.yml` | Scans the repo with detect-secrets and fails on anything not in `.secrets.baseline` |
+
+The same secret scan runs locally as a pre-commit hook. After cloning, install it
+with `pre-commit install`. Fake credentials in test fixtures are marked with
+`# pragma: allowlist secret`.
