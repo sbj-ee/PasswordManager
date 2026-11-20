@@ -105,9 +105,10 @@ def decode_key(text, source=KEY_ENV_VAR):
         key = bytes.fromhex(text)
     else:
         key = None
+        padded = text + "=" * (-len(text) % 4)  # secrets.token_urlsafe() omits padding
         for altchars in (None, b"-_"):
             try:
-                key = base64.b64decode(text, altchars=altchars, validate=True)
+                key = base64.b64decode(padded, altchars=altchars, validate=True)
                 break
             except (binascii.Error, ValueError):
                 continue

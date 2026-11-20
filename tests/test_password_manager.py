@@ -191,7 +191,8 @@ def test_load_key_decodes_hex():
 
 def test_load_key_decodes_base64():
     raw = bytes(range(32))
-    for text in (base64.b64encode(raw).decode(), base64.urlsafe_b64encode(raw).decode()):
+    for text in (base64.b64encode(raw).decode(), base64.urlsafe_b64encode(raw).decode(),
+                 base64.urlsafe_b64encode(raw).decode().rstrip("=")):
         assert bytes(load_key({KEY_ENV_VAR: text})) == raw
 
 
