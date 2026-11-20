@@ -28,6 +28,8 @@ htmlcov/
 *.log
 .env
 settings.py
+password_state.json
+.state-*.tmp
 
 # Claude Code
 .claude/

@@ -1,21 +1,34 @@
-"""
-This will retrieve the password from the Delinea Secret Server, then compare
-the hashed password to the stored hashed password.
+"""Fetch a secret from Delinea Secret Server and report whether its password
+differs from the stored fingerprint.
 
-pip install python-tss-sdk
+Configuration comes from .env (see .env.example). The secret ID can be given
+with --secret-id or SS_SECRET_ID.
+
+Exit codes: 0 = unchanged, 1 = changed, 2 = error.
 """
 
-import sys
-from PasswordManager import PasswordManager
-from delinea.secrets.server import DomainPasswordGrantAuthorizer
-from settings import ss_auth, ss_url, ss_api, ss_api2
-from urllib3.exceptions import InsecureRequestWarning
+import argparse
 import contextlib
-import requests
+import os
+import sys
 import warnings
-from getpass import getpass
+from pathlib import Path
+
+import requests
+from delinea.secrets.server import DomainPasswordGrantAuthorizer
+from dotenv import load_dotenv
+from urllib3.exceptions import InsecureRequestWarning
+
+from PasswordManager import PasswordManager, StateFileError, load_key
+
+EXIT_UNCHANGED = 0
+EXIT_CHANGED = 1
+EXIT_ERROR = 2
+
+REQUIRED_SS_VARS = ("SS_URL", "SS_USERNAME", "SS_DOMAIN", "SS_PASSWORD")
 
 old_merge_environment_settings = requests.Session.merge_environment_settings
+
 
 @contextlib.contextmanager
 def no_ssl_verification():
@@ -45,50 +58,82 @@ def no_ssl_verification():
         for adapter in opened_adapters:
             try:
                 adapter.close()
-            except:
+            except Exception:
                 pass
 
 
-def get_secret_creds(sid):
-    """ get the username and password for a secret ID """
+def ss_config(env=None):
+    """Read Secret Server settings from the environment.
+
+    Raises ValueError naming any missing variables.
+    """
+    env = os.environ if env is None else env
+    missing = [v for v in REQUIRED_SS_VARS if not env.get(v)]
+    if missing:
+        raise ValueError(f"missing environment variables: {', '.join(missing)}")
+    base_url = env["SS_URL"].rstrip("/")
+    return {
+        "base_url": base_url,
+        "api_url": env.get("SS_API_URL", base_url + "/api/v1").rstrip("/"),
+        "username": env["SS_USERNAME"],
+        "domain": env["SS_DOMAIN"],
+        "password": env["SS_PASSWORD"],
+    }
+
+
+def get_secret_creds(sid, cfg):
+    """Return (username, password) for a secret ID."""
     with no_ssl_verification():
-        authorizer = DomainPasswordGrantAuthorizer(*ss_auth)
-        resp = requests.get(ss_api + '/secrets/' + sid, headers=authorizer.headers())
-        if resp.status_code not in (200,304):
-            raise Exception(f"Error retrieving secret. {resp.status_code} {resp}")
-        password = [ x['itemValue'] for x in resp.json()['items'] if x['slug'] == 'password' ]
-        username = [ x['itemValue'] for x in resp.json()['items'] if x['slug'] == 'username' ]
-        return( username, password )
-
-EXIT_UNCHANGED = 0
-EXIT_CHANGED = 1
-EXIT_ERROR = 2
-
-
-def main():
-    """Return EXIT_UNCHANGED, EXIT_CHANGED, or EXIT_ERROR."""
-    pm = PasswordManager()
-    try:
-        username, password = get_secret_creds('12330')
-    except Exception as e:
-        print(f"error retrieving secret: {e}", file=sys.stderr)
-        return EXIT_ERROR
+        authorizer = DomainPasswordGrantAuthorizer(
+            cfg["base_url"], cfg["username"], cfg["domain"], cfg["password"]
+        )
+        resp = requests.get(
+            f"{cfg['api_url']}/secrets/{sid}", headers=authorizer.headers(), timeout=30
+        )
+    if resp.status_code not in (200, 304):
+        raise RuntimeError(f"Secret Server returned HTTP {resp.status_code}")
+    items = {x.get("slug"): x.get("itemValue") for x in resp.json().get("items", [])}
+    username, password = items.get("username"), items.get("password")
     if not username or not password:
-        print("error: secret is missing a username or password field", file=sys.stderr)
+        raise RuntimeError(f"secret {sid} is missing a username or password field")
+    return username, password
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--secret-id",
+        default=os.environ.get("SS_SECRET_ID"),
+        help="Secret Server secret ID (default: $SS_SECRET_ID)",
+    )
+    args = parser.parse_args(argv)
+    if not args.secret_id:
+        parser.error("no secret ID: pass --secret-id or set SS_SECRET_ID")
+    return args
+
+
+def main(argv=None):
+    """Return EXIT_UNCHANGED, EXIT_CHANGED, or EXIT_ERROR."""
+    load_dotenv(Path(__file__).with_name(".env"))
+    args = parse_args(argv)
+
+    try:
+        pm = PasswordManager(load_key())
+        if not pm.is_initialized():
+            raise RuntimeError("no password stored yet; run set_stored_password.py first")
+        cfg = ss_config()
+        username, password = get_secret_creds(args.secret_id, cfg)
+        changed = pm.has_password_changed(password)
+    except (ValueError, RuntimeError, StateFileError, requests.RequestException) as e:
+        print(f"error: {e}", file=sys.stderr)
         return EXIT_ERROR
 
-    ss_hash = pm._hash_password(password[0])
-    print(f"ss_user={username[0]}")
-
-    if not pm.has_password_changed(ss_hash):
-        print("password has not changed")
-        status = EXIT_UNCHANGED
-    else:
-        print("ss password differs from stored password")
-        status = EXIT_CHANGED
-    print(f"ss_password hash is: {ss_hash}")
-    print(f"stored password is:  {pm.get_current_password()}")
-    return status
+    print(f"secret {args.secret_id} (user {username}): ", end="")
+    if changed:
+        print("password differs from stored password")
+        return EXIT_CHANGED
+    print("password has not changed")
+    return EXIT_UNCHANGED
 
 
 if __name__ == "__main__":
