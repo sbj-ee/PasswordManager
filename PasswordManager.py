@@ -3,16 +3,21 @@ import os
 from datetime import datetime
 import hashlib
 
+# Relative data-file paths resolve against this module's directory, not the
+# caller's working directory, so the scripts behave the same from anywhere.
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
 class PasswordManager:
     def __init__(self, current_file='current_password.pkl', history_file='password_history.pkl'):
-        self.current_file = current_file
-        self.history_file = history_file
+        self.current_file = os.path.join(BASE_DIR, current_file)
+        self.history_file = os.path.join(BASE_DIR, history_file)
         # Initialize files if they don't exist
-        if not os.path.exists(current_file):
-            with open(current_file, 'wb') as f:
+        if not os.path.exists(self.current_file):
+            with open(self.current_file, 'wb') as f:
                 pickle.dump(None, f)
-        if not os.path.exists(history_file):
-            with open(history_file, 'wb') as f:
+        if not os.path.exists(self.history_file):
+            with open(self.history_file, 'wb') as f:
                 pickle.dump([], f)
 
     def _hash_password(self, password):

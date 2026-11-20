@@ -27,6 +27,7 @@ htmlcov/
 *.pkl
 *.log
 .env
+settings.py
 
 # Claude Code
 .claude/
