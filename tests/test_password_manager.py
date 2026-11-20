@@ -1,14 +1,22 @@
+import base64
+import hashlib
+import hmac
 import json
 import os
 import stat
 
 import pytest
 
+import PasswordManager as module
 from PasswordManager import (
     KEY_ENV_VAR,
+    KEY_FILE_ENV_VAR,
     PasswordManager,
     StateFileError,
+    audit_event,
+    decode_key,
     load_key,
+    permission_warnings,
 )
 
 KEY = b"k" * 32
@@ -99,7 +107,7 @@ def test_writing_one_secret_preserves_others(pm, state_file):
     pm.set_password("b")
     secrets = json.load(open(state_file))["secrets"]
     assert set(secrets) == {SID, "200"}
-    assert secrets["200"]["current"] == pm.fingerprint("x")
+    assert secrets["200"]["current"] == other(state_file).fingerprint("x")
 
 
 def test_int_and_str_secret_ids_are_the_same(state_file):
@@ -156,7 +164,8 @@ def test_failed_write_leaves_no_temp_file(pm, state_file, mocker):
     mocker.patch("PasswordManager.json.dump", side_effect=OSError("disk full"))
     with pytest.raises(OSError):
         pm.set_password("a")
-    assert os.listdir(os.path.dirname(state_file)) == []
+    assert not [f for f in os.listdir(os.path.dirname(state_file)) if f.endswith(".tmp")]
+    assert not os.path.exists(state_file)
 
 
 def test_relative_state_file_resolves_next_to_module():
@@ -171,11 +180,330 @@ def test_empty_key_rejected():
         PasswordManager(b"", SID)
 
 
-def test_load_key_accepts_long_enough_key():
-    assert load_key({KEY_ENV_VAR: "x" * 32}) == b"x" * 32
+HEX_KEY = "0f" * 32  # obviously fake test key  # pragma: allowlist secret
 
 
-@pytest.mark.parametrize("env", [{}, {KEY_ENV_VAR: ""}, {KEY_ENV_VAR: "short"}])
-def test_load_key_rejects_missing_or_short(env):
-    with pytest.raises(ValueError, match=KEY_ENV_VAR):
+def test_load_key_decodes_hex():
+    key = load_key({KEY_ENV_VAR: HEX_KEY})
+    assert bytes(key) == bytes.fromhex(HEX_KEY)
+    assert key.legacy == HEX_KEY.encode()
+
+
+def test_load_key_decodes_base64():
+    raw = bytes(range(32))
+    for text in (base64.b64encode(raw).decode(), base64.urlsafe_b64encode(raw).decode(),
+                 base64.urlsafe_b64encode(raw).decode().rstrip("=")):
+        assert bytes(load_key({KEY_ENV_VAR: text})) == raw
+
+
+@pytest.mark.parametrize("env", [
+    {},
+    {KEY_ENV_VAR: ""},
+    {KEY_ENV_VAR: "short"},
+    {KEY_ENV_VAR: "k" * 32},              # old minimum: 32 arbitrary characters
+    {KEY_ENV_VAR: "0f" * 16},             # hex, but only 16 bytes
+    {KEY_ENV_VAR: base64.b64encode(bytes(31)).decode()},  # base64 of 31 bytes
+    {KEY_ENV_VAR: "not base64 at all !!!" * 3},
+])
+def test_load_key_rejects_missing_short_or_undecodable(env):
+    with pytest.raises(ValueError, match=KEY_ENV_VAR) as exc:
         load_key(env)
+    if env.get(KEY_ENV_VAR):
+        assert env[KEY_ENV_VAR] not in str(exc.value)  # never echo the key
+
+
+def test_load_key_from_file(tmp_path):
+    path = tmp_path / "hmac.key"
+    path.write_text(HEX_KEY + "\n")
+    path.chmod(0o600)
+    assert bytes(load_key({KEY_FILE_ENV_VAR: str(path)})) == bytes.fromhex(HEX_KEY)
+
+
+@pytest.mark.parametrize("mode", [0o640, 0o604, 0o620])
+def test_load_key_file_must_be_private(tmp_path, mode):
+    path = tmp_path / "hmac.key"
+    path.write_text(HEX_KEY)
+    path.chmod(mode)
+    with pytest.raises(ValueError, match="chmod 600"):
+        load_key({KEY_FILE_ENV_VAR: str(path)})
+
+
+def test_load_key_file_missing(tmp_path):
+    with pytest.raises(ValueError, match=KEY_FILE_ENV_VAR):
+        load_key({KEY_FILE_ENV_VAR: str(tmp_path / "nope")})
+
+
+def test_load_key_file_not_regular(tmp_path):
+    with pytest.raises(ValueError, match="regular file|cannot open"):
+        load_key({KEY_FILE_ENV_VAR: str(tmp_path)})
+
+
+def test_load_key_file_symlink_refused(tmp_path):
+    real = tmp_path / "real.key"
+    real.write_text(HEX_KEY)
+    real.chmod(0o600)
+    link = tmp_path / "link.key"
+    link.symlink_to(real)
+    with pytest.raises(ValueError, match="cannot open"):
+        load_key({KEY_FILE_ENV_VAR: str(link)})
+
+
+def test_load_key_file_bad_contents(tmp_path):
+    path = tmp_path / "hmac.key"
+    path.write_text("short")
+    path.chmod(0o600)
+    with pytest.raises(ValueError, match=KEY_FILE_ENV_VAR):
+        load_key({KEY_FILE_ENV_VAR: str(path)})
+
+
+def test_load_key_both_sources_is_an_error(tmp_path):
+    with pytest.raises(ValueError, match="only one"):
+        load_key({KEY_FILE_ENV_VAR: str(tmp_path / "k"), KEY_ENV_VAR: HEX_KEY})
+
+
+def test_decode_key_strips_whitespace():
+    assert bytes(decode_key("  " + HEX_KEY + "\n")) == bytes.fromhex(HEX_KEY)
+
+
+# -- fingerprint scheme 2 --------------------------------------------------------
+
+
+def test_fingerprint_binds_secret_id(state_file):
+    a = PasswordManager(KEY, "1", state_file=state_file)
+    b = PasswordManager(KEY, "2", state_file=state_file)
+    assert a.fingerprint("pw") != b.fingerprint("pw")
+    expected = hmac.new(KEY, b"1\x00pw", hashlib.sha256).hexdigest()
+    assert a.fingerprint("pw") == expected
+
+
+def test_secret_id_cannot_contain_nul():
+    with pytest.raises(ValueError, match="NUL"):
+        PasswordManager(KEY, "1\x002")
+
+
+def test_new_state_has_version_and_scheme(pm, state_file):
+    pm.set_password("a")
+    state = json.load(open(state_file))
+    assert state["version"] == module.STATE_VERSION == 2
+    assert state["secrets"][SID]["scheme"] == 2
+    pm.set_password("b")
+    history = json.load(open(state_file))["secrets"][SID]["history"]
+    assert history[0]["scheme"] == 2
+
+
+def test_hmac_key_object_uses_decoded_key(state_file):
+    key = decode_key(HEX_KEY)
+    pm = PasswordManager(key, SID, state_file=state_file)
+    expected = hmac.new(bytes.fromhex(HEX_KEY), SID.encode() + b"\x00pw", hashlib.sha256)
+    assert pm.fingerprint("pw") == expected.hexdigest()
+
+
+# -- migration from version 1 state ----------------------------------------------
+
+
+def write_v1_state(state_file, key_text, passwords):
+    """A state file exactly as the previous release wrote it."""
+    secrets = {
+        sid: {
+            "current": hmac.new(key_text.encode(), pw.encode(), hashlib.sha256).hexdigest(),
+            "history": [],
+        }
+        for sid, pw in passwords.items()
+    }
+    with open(state_file, "w") as f:
+        json.dump({"secrets": secrets}, f)
+
+
+def test_v1_entry_matches_and_is_upgraded_on_check(state_file):
+    write_v1_state(state_file, HEX_KEY, {SID: "old-pw", "200": "other"})
+    pm = PasswordManager(decode_key(HEX_KEY), SID, state_file=state_file)
+    assert pm.needs_upgrade()
+    assert pm.has_password_changed("old-pw") is False
+    assert not pm.needs_upgrade()
+    state = json.load(open(state_file))
+    assert state["version"] == 2
+    assert state["secrets"][SID] == {"scheme": 2, "current": pm.fingerprint("old-pw"),
+                                     "history": []}
+    # Untouched secrets stay legacy until they are checked themselves
+    assert "scheme" not in state["secrets"]["200"]
+    assert PasswordManager(decode_key(HEX_KEY), "200",
+                           state_file=state_file).has_password_changed("other") is False
+    assert json.load(open(state_file))["secrets"]["200"]["scheme"] == 2
+
+
+def test_v1_entry_detects_a_change_without_upgrading(state_file):
+    write_v1_state(state_file, HEX_KEY, {SID: "old-pw"})
+    pm = PasswordManager(decode_key(HEX_KEY), SID, state_file=state_file)
+    before = open(state_file).read()
+    assert pm.has_password_changed("rotated") is True
+    assert open(state_file).read() == before
+    assert pm.needs_upgrade()
+
+
+def test_v1_entry_accepting_a_change_moves_legacy_hash_to_history(state_file):
+    write_v1_state(state_file, HEX_KEY, {SID: "old-pw"})
+    pm = PasswordManager(decode_key(HEX_KEY), SID, state_file=state_file)
+    legacy = pm.get_current_hash()
+    assert pm.set_password("rotated") is True
+    entry = json.load(open(state_file))["secrets"][SID]
+    assert entry["scheme"] == 2
+    assert entry["current"] == pm.fingerprint("rotated")
+    assert entry["history"][0]["hash"] == legacy
+    assert entry["history"][0]["scheme"] == 1
+
+
+def test_v1_entry_set_same_password_upgrades_and_reports_unchanged(state_file):
+    write_v1_state(state_file, HEX_KEY, {SID: "old-pw"})
+    pm = PasswordManager(decode_key(HEX_KEY), SID, state_file=state_file)
+    assert pm.set_password("old-pw") is False
+    assert not pm.needs_upgrade()
+    assert pm.get_password_history() == []
+
+
+def test_v1_upgrade_failure_still_answers_unchanged(state_file, mocker, caplog):
+    write_v1_state(state_file, HEX_KEY, {SID: "old-pw"})
+    pm = PasswordManager(decode_key(HEX_KEY), SID, state_file=state_file)
+    mocker.patch.object(PasswordManager, "_write_all", side_effect=OSError("read-only"))
+    assert pm.has_password_changed("old-pw") is False
+    assert "could not upgrade" in caplog.text
+    assert pm.needs_upgrade()
+
+
+def test_v1_with_wrong_key_reads_as_changed(state_file):
+    write_v1_state(state_file, HEX_KEY, {SID: "old-pw"})
+    pm = PasswordManager(decode_key("1e" * 32), SID, state_file=state_file)
+    assert pm.has_password_changed("old-pw") is True
+
+
+def test_unknown_state_version_rejected(pm, state_file):
+    with open(state_file, "w") as f:
+        json.dump({"version": 99, "secrets": {}}, f)
+    with pytest.raises(StateFileError, match="version"):
+        pm.get_current_hash()
+
+
+def test_unknown_entry_scheme_rejected(pm, state_file):
+    with open(state_file, "w") as f:
+        json.dump({"version": 2, "secrets": {SID: {"scheme": 7, "current": "x",
+                                                    "history": []}}}, f)
+    with pytest.raises(StateFileError, match="scheme"):
+        pm.get_current_hash()
+
+
+# -- locking and durability ------------------------------------------------------
+
+
+def test_writes_take_an_exclusive_lock(pm, mocker):
+    flock = mocker.spy(module.fcntl, "flock")
+    pm.set_password("a")
+    assert flock.call_args.args[1] == module.fcntl.LOCK_EX
+    assert stat.S_IMODE(os.stat(pm.lock_file).st_mode) == 0o600
+
+
+def test_lock_is_exclusive_across_handles(pm):
+    import fcntl
+
+    pm.set_password("a")
+    with pm._locked():
+        fd = os.open(pm.lock_file, os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+
+
+def test_concurrent_writers_do_not_lose_updates(state_file):
+    import multiprocessing
+
+    ctx = multiprocessing.get_context("fork")
+    procs = [ctx.Process(target=_set_in_child, args=(state_file, str(i))) for i in range(8)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(30)
+        assert p.exitcode == 0
+    assert set(json.load(open(state_file))["secrets"]) == {str(i) for i in range(8)}
+
+
+def _set_in_child(state_file, sid):
+    PasswordManager(KEY, sid, state_file=state_file).set_password("pw")
+
+
+def test_write_fsyncs_file_and_directory(pm, mocker):
+    fsync = mocker.spy(module.os, "fsync")
+    pm.set_password("a")
+    assert fsync.call_count >= 2
+
+
+def test_fsync_dir_tolerates_errors(tmp_path, mocker):
+    mocker.patch.object(module.os, "fsync", side_effect=OSError("nope"))
+    module._fsync_dir(str(tmp_path))
+    module._fsync_dir(str(tmp_path / "missing"))
+
+
+# -- permissions -----------------------------------------------------------------
+
+
+def test_permission_warnings_for_files(tmp_path):
+    f = tmp_path / "f"
+    f.write_text("x")
+    f.chmod(0o600)
+    assert permission_warnings(str(f), "thing") == []
+    f.chmod(0o644)
+    [w] = permission_warnings(str(f), "thing")
+    assert "chmod 600" in w and "0644" in w
+    assert permission_warnings(str(tmp_path / "missing"), "thing") == []
+
+
+def test_permission_warnings_for_directories(tmp_path):
+    d = tmp_path / "d"
+    d.mkdir()
+    d.chmod(0o755)
+    assert permission_warnings(str(d), "dir", directory=True) == []
+    d.chmod(0o777)
+    assert "go-w" in permission_warnings(str(d), "dir", directory=True)[0]
+    d.chmod(0o1777)  # sticky, like /tmp
+    assert permission_warnings(str(d), "dir", directory=True) == []
+    d.chmod(0o755)
+
+
+def test_state_file_path_env(monkeypatch, tmp_path):
+    monkeypatch.setenv(module.STATE_FILE_ENV_VAR, str(tmp_path / "s.json"))
+    assert module.state_file_path() == str(tmp_path / "s.json")
+    assert module.state_file_path({}) == os.path.join(module.BASE_DIR, "password_state.json")
+
+
+# -- audit log -------------------------------------------------------------------
+
+
+def test_audit_event_appends_json_lines_0600(tmp_path):
+    path = str(tmp_path / "audit.log")
+    audit_event("12", "accepted", "tool-a", path=path)
+    audit_event("13", "changed", "tool-b", path=path)
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    lines = [json.loads(line) for line in open(path)]
+    assert [(r["secret_id"], r["event"], r["tool"]) for r in lines] == [
+        ("12", "accepted", "tool-a"), ("13", "changed", "tool-b")]
+    assert set(lines[0]) == {"time", "user", "host", "tool", "secret_id", "event"}
+    assert lines[0]["time"].endswith("+00:00")
+
+
+def test_audit_event_default_path(monkeypatch, tmp_path):
+    monkeypatch.setenv(module.AUDIT_LOG_ENV_VAR, str(tmp_path / "a.log"))
+    audit_event("1", "stored", "t")
+    assert os.path.exists(tmp_path / "a.log")
+
+
+def test_audit_event_refuses_symlink(tmp_path):
+    target = tmp_path / "target"
+    target.write_text("")
+    link = tmp_path / "audit.log"
+    link.symlink_to(target)
+    with pytest.raises(OSError):
+        audit_event("1", "stored", "t", path=str(link))
+
+
+def test_current_user_falls_back_to_uid(mocker):
+    mocker.patch.object(module.getpass, "getuser", side_effect=OSError("no user"))
+    assert module._current_user() == str(os.getuid())

@@ -1,13 +1,23 @@
+import json
 import os
+import runpy
+import stat
 
 import pytest
 import requests
 from delinea.secrets.server import SecretServerError
 
 import check_stored_passwd as check
-from PasswordManager import KEY_ENV_VAR, PasswordManager
+from PasswordManager import (
+    AUDIT_LOG_ENV_VAR,
+    KEY_ENV_VAR,
+    KEY_FILE_ENV_VAR,
+    STATE_FILE_ENV_VAR,
+    PasswordManager,
+    decode_key,
+)
 
-KEY = "k" * 32
+KEY = "0f" * 32  # obviously fake test key  # pragma: allowlist secret
 SID = "1"
 SS_ENV = {
     "SS_URL": "https://ss.example.com/SecretServer/",
@@ -19,23 +29,28 @@ SS_ENV = {
 
 @pytest.fixture
 def env(monkeypatch, tmp_path, mocker):
-    """Isolated environment: no real .env, a temp state file, SS settings set.
+    """Isolated environment: no real .env, temp state/audit files, SS settings set.
 
     Returns a factory for PasswordManagers sharing the test's state file.
     """
     mocker.patch.object(check, "load_dotenv")
     for var in (*SS_ENV, "SS_API_URL", "SS_SECRET_ID", "SS_CA_BUNDLE",
-                "REQUESTS_CA_BUNDLE", KEY_ENV_VAR):
+                "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", KEY_ENV_VAR, KEY_FILE_ENV_VAR):
         monkeypatch.delenv(var, raising=False)
     for var, value in SS_ENV.items():
         monkeypatch.setenv(var, value)
     monkeypatch.setenv(KEY_ENV_VAR, KEY)
     state_file = str(tmp_path / "state.json")
-    mocker.patch.object(
-        check, "PasswordManager",
-        side_effect=lambda key, sid: PasswordManager(key, sid, state_file=state_file),
-    )
-    return lambda sid=SID: PasswordManager(KEY.encode(), sid, state_file=state_file)
+    monkeypatch.setenv(STATE_FILE_ENV_VAR, state_file)
+    monkeypatch.setenv(AUDIT_LOG_ENV_VAR, str(tmp_path / "audit.log"))
+    return lambda sid=SID: PasswordManager(decode_key(KEY), sid, state_file=state_file)
+
+
+def audit_records(tmp_path):
+    path = tmp_path / "audit.log"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines()]
 
 
 def fake_secret(mocker, username="svc_app", password="current"):  # pragma: allowlist secret
@@ -70,11 +85,11 @@ def test_without_accept_change_is_not_stored(env, mocker):
     assert pm.has_password_changed("old") is False
 
 
-def test_accept_stores_change_and_still_exits_1(env, mocker, capsys):
+def test_accept_stores_change_and_exits_3(env, mocker, capsys, tmp_path):
     pm = env()
     pm.set_password("old")
     fake_secret(mocker, password="new-pw")  # pragma: allowlist secret
-    assert check.main(["--secret-id", SID, "--accept"]) == check.EXIT_CHANGED
+    assert check.main(["--secret-id", SID, "--accept"]) == check.EXIT_ACCEPTED == 3
     out = capsys.readouterr().out
     assert f"accepted new password for secret {SID}" in out
     assert "new-pw" not in out
@@ -82,13 +97,18 @@ def test_accept_stores_change_and_still_exits_1(env, mocker, capsys):
     assert pm.get_last_hash() == pm.fingerprint("old")
     # Next run sees the accepted password as current
     assert check.main(["--secret-id", SID, "--accept"]) == check.EXIT_UNCHANGED
+    [record] = audit_records(tmp_path)
+    assert (record["secret_id"], record["event"]) == (SID, "accepted")
+    assert stat.S_IMODE(os.stat(tmp_path / "audit.log").st_mode) == 0o600
+    raw = (tmp_path / "audit.log").read_text()
+    assert "new-pw" not in raw and pm.fingerprint("new-pw") not in raw
 
 
 def test_accept_with_no_change_writes_nothing(env, mocker):
     pm = env()
     pm.set_password("current")
     fake_secret(mocker)
-    save = mocker.spy(PasswordManager, "_save")
+    save = mocker.spy(PasswordManager, "_write_all")
     assert check.main(["--secret-id", SID, "--accept"]) == check.EXIT_UNCHANGED
     save.assert_not_called()
     assert pm.get_password_history() == []
@@ -111,14 +131,15 @@ def test_accept_does_not_initialize_an_unknown_secret(env, mocker, capsys):
     creds.assert_not_called()
 
 
-def test_accept_failure_exits_2(env, mocker, capsys):
+def test_accept_failure_exits_2(env, mocker, capsys, tmp_path):
     env().set_password("old")
     fake_secret(mocker, password="new-pw")  # pragma: allowlist secret
-    mocker.patch.object(PasswordManager, "_save", side_effect=OSError("disk full"))
+    mocker.patch.object(PasswordManager, "_write_all", side_effect=OSError("disk full"))
     assert check.main(["--secret-id", SID, "--accept"]) == check.EXIT_ERROR
     captured = capsys.readouterr()
     assert "differs" in captured.out
     assert "change detected but not accepted: disk full" in captured.err
+    assert [r["event"] for r in audit_records(tmp_path)] == ["accept_failed"]
 
 
 def test_compares_against_the_requested_secret_only(env, mocker):
@@ -130,7 +151,7 @@ def test_compares_against_the_requested_secret_only(env, mocker):
 
 
 def test_nothing_stored_for_this_secret_exits_2(env, mocker, capsys):
-    env("other").set_password("current")
+    env("999").set_password("current")
     creds = fake_secret(mocker)
     assert check.main(["--secret-id", SID]) == check.EXIT_ERROR
     assert f"set_stored_password.py --secret-id {SID}" in capsys.readouterr().err
@@ -189,8 +210,8 @@ def test_ss_config_derives_api_url():
 
 
 def test_ss_config_api_url_override():
-    cfg = check.ss_config({**SS_ENV, "SS_API_URL": "https://api.example.com/v2/"})
-    assert cfg["api_url"] == "https://api.example.com/v2"
+    cfg = check.ss_config({**SS_ENV, "SS_API_URL": "https://SS.example.com:443/api/v2/"})
+    assert cfg["api_url"] == "https://SS.example.com:443/api/v2"
 
 
 def test_ss_config_ca_bundle(tmp_path):
@@ -212,6 +233,7 @@ def test_ca_bundle_is_exported_for_the_sdk(env, monkeypatch, tmp_path, mocker):
     fake_secret(mocker)
     check.main(["--secret-id", SID])
     assert os.environ["REQUESTS_CA_BUNDLE"] == str(ca)
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE")
 
 
 def test_no_ca_bundle_leaves_requests_env_alone(env, mocker):
@@ -267,9 +289,24 @@ def test_get_secret_creds_uses_ca_bundle(authorizer, mocker, tmp_path):
     assert get.call_args.kwargs["verify"] == str(ca)
 
 
-def test_get_secret_creds_http_error(authorizer, mocker):
-    mocker.patch.object(check.requests, "get", return_value=FakeResponse(403, []))
-    with pytest.raises(RuntimeError, match="403"):
+@pytest.mark.parametrize("status", [403, 304, 302, 201, 204, 500])
+def test_get_secret_creds_only_accepts_200(authorizer, mocker, status):
+    mocker.patch.object(check.requests, "get", return_value=FakeResponse(status, OK_ITEMS))
+    with pytest.raises(RuntimeError, match=str(status)):
+        check.get_secret_creds("7", check.ss_config(SS_ENV))
+
+
+def test_get_secret_creds_does_not_follow_redirects(authorizer, mocker):
+    get = mocker.patch.object(check.requests, "get", return_value=FakeResponse(200, OK_ITEMS))
+    check.get_secret_creds("7", check.ss_config(SS_ENV))
+    assert get.call_args.kwargs["allow_redirects"] is False
+
+
+def test_get_secret_creds_non_json(authorizer, mocker):
+    resp = FakeResponse(200, [])
+    resp.json = mocker.Mock(side_effect=ValueError("bad"))
+    mocker.patch.object(check.requests, "get", return_value=resp)
+    with pytest.raises(RuntimeError, match="not JSON"):
         check.get_secret_creds("7", check.ss_config(SS_ENV))
 
 
@@ -300,3 +337,228 @@ def test_no_global_requests_patching():
     # The old no_ssl_verification() helper monkeypatched requests.Session.
     assert not hasattr(check, "no_ssl_verification")
     assert requests.Session.merge_environment_settings.__module__ == "requests.sessions"
+
+
+# -- #2 https and same-host ------------------------------------------------------
+
+
+@pytest.mark.parametrize("url", [
+    "http://ss.example.com/SecretServer",
+    "HTTP://ss.example.com/SecretServer",
+    "ftp://ss.example.com/",
+    "ss.example.com/SecretServer",
+    "https:///SecretServer",
+    "https://user:pw@ss.example.com/SecretServer",  # pragma: allowlist secret
+    "https://ss.example.com/SecretServer?x=1",
+    "https://ss.example.com:notaport/",
+])
+def test_ss_url_must_be_plain_https(url):
+    with pytest.raises(ValueError, match="SS_URL"):
+        check.ss_config({**SS_ENV, "SS_URL": url})
+
+
+@pytest.mark.parametrize("api_url, msg", [
+    ("http://ss.example.com/SecretServer/api/v1", "https"),
+    ("https://evil.example.net/api/v1", "same host"),
+    ("https://ss.example.com:8443/SecretServer/api/v1", "same host"),
+    ("https://ss.example.com.evil.example.net/api/v1", "same host"),
+])
+def test_api_url_must_be_https_on_the_same_host(api_url, msg):
+    with pytest.raises(ValueError, match=msg):
+        check.ss_config({**SS_ENV, "SS_API_URL": api_url})
+
+
+def test_ss_url_explicit_default_port_is_same_host():
+    cfg = check.ss_config({**SS_ENV, "SS_URL": "https://ss.example.com:443/SS",
+                           "SS_API_URL": "https://ss.example.com/SS/api/v1"})
+    assert cfg["api_url"] == "https://ss.example.com/SS/api/v1"
+
+
+def test_http_ss_url_exits_2_before_login(env, monkeypatch, mocker, capsys):
+    env().set_password("current")
+    monkeypatch.setenv("SS_URL", "http://ss.example.com/SecretServer")
+    auth = mocker.patch.object(check, "DomainPasswordGrantAuthorizer")
+    assert check.main(["--secret-id", SID]) == check.EXIT_ERROR
+    assert "https://" in capsys.readouterr().err
+    auth.assert_not_called()
+
+
+# -- #4 exit codes and audit log -------------------------------------------------
+
+
+def test_exit_codes_are_distinct():
+    codes = {check.EXIT_UNCHANGED, check.EXIT_CHANGED, check.EXIT_ERROR, check.EXIT_ACCEPTED}
+    assert codes == {0, 1, 2, 3}
+
+
+def test_changed_without_accept_is_audited(env, mocker, tmp_path):
+    env().set_password("old")
+    fake_secret(mocker, password="new-pw")  # pragma: allowlist secret
+    assert check.main(["--secret-id", SID]) == check.EXIT_CHANGED
+    [record] = audit_records(tmp_path)
+    assert record["event"] == "changed"
+    assert record["tool"] == "check_stored_passwd"
+
+
+def test_unchanged_is_not_audited(env, mocker, tmp_path):
+    env().set_password("current")
+    fake_secret(mocker)
+    check.main(["--secret-id", SID])
+    assert audit_records(tmp_path) == []
+
+
+def test_audit_failure_after_accept_exits_2(env, mocker, capsys, monkeypatch, tmp_path):
+    pm = env()
+    pm.set_password("old")
+    fake_secret(mocker, password="new-pw")  # pragma: allowlist secret
+    monkeypatch.setenv(AUDIT_LOG_ENV_VAR, str(tmp_path / "missing-dir" / "audit.log"))
+    assert check.main(["--secret-id", SID, "--accept"]) == check.EXIT_ERROR
+    assert "accepted but not audited" in capsys.readouterr().err
+    assert pm.has_password_changed("new-pw") is False  # stored nonetheless
+
+
+def test_audit_failure_without_accept_still_exits_1(env, mocker, capsys, monkeypatch, tmp_path):
+    env().set_password("old")
+    fake_secret(mocker, password="new-pw")  # pragma: allowlist secret
+    monkeypatch.setenv(AUDIT_LOG_ENV_VAR, str(tmp_path / "missing-dir" / "audit.log"))
+    assert check.main(["--secret-id", SID]) == check.EXIT_CHANGED
+    assert "warning: cannot write audit log" in capsys.readouterr().err
+
+
+def test_accept_failure_with_audit_failure_exits_2(env, mocker, capsys, monkeypatch, tmp_path):
+    env().set_password("old")
+    fake_secret(mocker, password="new-pw")  # pragma: allowlist secret
+    mocker.patch.object(PasswordManager, "_write_all", side_effect=OSError("disk full"))
+    monkeypatch.setenv(AUDIT_LOG_ENV_VAR, str(tmp_path / "missing-dir" / "audit.log"))
+    assert check.main(["--secret-id", SID, "--accept"]) == check.EXIT_ERROR
+    assert "warning: cannot write audit log" in capsys.readouterr().err
+
+
+# -- #6 numeric secret IDs -------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad", ["abc", "12a", "../1", "1/2", "-1", "1.0", "", " ",
+                                 "\u0661\u0662", "１２"])
+def test_secret_id_must_be_digits(env, mocker, bad):
+    creds = fake_secret(mocker)
+    with pytest.raises(SystemExit) as exc:
+        check.main(["--secret-id", bad])
+    assert exc.value.code == 2
+    creds.assert_not_called()
+
+
+def test_secret_id_from_env_is_validated(env, monkeypatch, mocker, capsys):
+    monkeypatch.setenv("SS_SECRET_ID", "../etc")
+    with pytest.raises(SystemExit) as exc:
+        check.main([])
+    assert exc.value.code == 2
+    assert "SS_SECRET_ID" in capsys.readouterr().err
+
+
+def test_secret_id_is_normalised(env, mocker):
+    env("12").set_password("current")
+    creds = fake_secret(mocker)
+    assert check.main(["--secret-id", "0012"]) == check.EXIT_UNCHANGED
+    assert creds.call_args.args[0] == "12"
+
+
+# -- #7 inherited CA bundles -----------------------------------------------------
+
+
+@pytest.mark.parametrize("var", ["REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"])
+def test_inherited_ca_bundle_is_neutralised(env, monkeypatch, mocker, capsys, var):
+    monkeypatch.setenv(var, "/tmp/attacker-ca.pem")
+    env().set_password("current")
+    fake_secret(mocker)
+    assert check.main(["--secret-id", SID]) == check.EXIT_UNCHANGED
+    assert var not in os.environ
+    assert f"ignoring inherited {var}" in capsys.readouterr().err
+
+
+def test_ss_ca_bundle_overrides_curl_ca_bundle(tmp_path):
+    environ = {"CURL_CA_BUNDLE": "/elsewhere.pem"}
+    assert check.use_ca_bundle(str(tmp_path / "ca.pem"), environ) == str(tmp_path / "ca.pem")
+    assert environ == {"REQUESTS_CA_BUNDLE": str(tmp_path / "ca.pem")}
+
+
+def test_default_bundle_path_reported(capsys):
+    environ = {}
+    assert check.use_ca_bundle(None, environ) == requests.certs.where()
+    assert capsys.readouterr().err == ""
+
+
+def test_verbose_reports_bundle_and_username(env, mocker, capsys):
+    env().set_password("current")
+    fake_secret(mocker)
+    check.main(["--secret-id", SID, "--verbose"])
+    captured = capsys.readouterr()
+    assert "tls: verifying Secret Server certificate with" in captured.err
+    assert "(user svc_app)" in captured.out
+
+
+# -- #14 username only with --verbose --------------------------------------------
+
+
+def test_username_not_printed_by_default(env, mocker, capsys):
+    env().set_password("current")
+    fake_secret(mocker)
+    check.main(["--secret-id", SID])
+    out = capsys.readouterr().out
+    assert "svc_app" not in out
+    assert out.startswith(f"secret {SID}: ")
+
+
+# -- #9 permissions --------------------------------------------------------------
+
+
+def test_warns_on_group_readable_state_file(env, mocker, capsys):
+    pm = env()
+    pm.set_password("current")
+    os.chmod(pm.state_file, 0o644)
+    fake_secret(mocker)
+    assert check.main(["--secret-id", SID]) == check.EXIT_UNCHANGED
+    assert "state file" in capsys.readouterr().err
+
+
+def test_warns_on_group_readable_env_file(env, mocker, capsys, tmp_path):
+    env().set_password("current")
+    fake_secret(mocker)
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("X=1\n")
+    dotenv.chmod(0o644)
+    mocker.patch.object(check, "Path", return_value=mocker.Mock(
+        with_name=mocker.Mock(return_value=dotenv)))
+    assert check.main(["--secret-id", SID]) == check.EXIT_UNCHANGED
+    assert ".env" in capsys.readouterr().err
+
+
+def test_key_file_used(env, monkeypatch, mocker, tmp_path):
+    key_file = tmp_path / "hmac.key"
+    key_file.write_text(KEY)
+    key_file.chmod(0o600)
+    env().set_password("current")
+    monkeypatch.delenv(KEY_ENV_VAR)
+    monkeypatch.setenv(KEY_FILE_ENV_VAR, str(key_file))
+    fake_secret(mocker)
+    assert check.main(["--secret-id", SID]) == check.EXIT_UNCHANGED
+
+
+def test_legacy_state_is_upgraded_by_a_check(env, mocker, tmp_path):
+    import hashlib
+    import hmac
+
+    state_file = tmp_path / "state.json"
+    legacy = hmac.new(KEY.encode(), b"current", hashlib.sha256).hexdigest()
+    state_file.write_text(json.dumps({"secrets": {SID: {"current": legacy, "history": []}}}))
+    fake_secret(mocker)
+    assert check.main(["--secret-id", SID]) == check.EXIT_UNCHANGED
+    state = json.loads(state_file.read_text())
+    assert state["version"] == 2
+    assert state["secrets"][SID]["current"] == env().fingerprint("current")
+
+
+def test_script_entry_point(monkeypatch):
+    monkeypatch.setattr("sys.argv", ["check_stored_passwd.py", "--secret-id", "abc"])
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(check.__file__, run_name="__main__")
+    assert exc.value.code == 2

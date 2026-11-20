@@ -1,43 +1,52 @@
 """Prompt for a secret's password and store its fingerprint.
 
-The secret ID comes from --secret-id or SS_SECRET_ID, and must match the one
-check_stored_passwd.py is run with.
+The secret ID (digits only) comes from --secret-id or SS_SECRET_ID, and must
+match the one check_stored_passwd.py is run with. Each stored password is
+recorded in the audit log (PM_AUDIT_LOG, default audit.log).
 
 Exit codes: 0 = stored (or already current), 2 = error.
 """
 
 import argparse
-import os
 import sys
 from getpass import getpass
 from pathlib import Path
 
 from dotenv import load_dotenv
 
-from PasswordManager import PasswordManager, StateFileError, load_key
+import pm_cli
+from PasswordManager import (
+    PasswordManager,
+    StateFileError,
+    audit_event,
+    audit_log_path,
+    load_key,
+    state_file_path,
+)
 
 EXIT_OK = 0
 EXIT_ERROR = 2
 
+TOOL = "set_stored_password"
+
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument(
-        "--secret-id",
-        default=os.environ.get("SS_SECRET_ID"),
-        help="Secret Server secret ID (default: $SS_SECRET_ID)",
-    )
+    pm_cli.add_secret_id_argument(parser)
     args = parser.parse_args(argv)
-    if not args.secret_id:
-        parser.error("no secret ID: pass --secret-id or set SS_SECRET_ID")
-    return args
+    return pm_cli.finish_secret_id(parser, args)
 
 
 def main(argv=None):
-    load_dotenv(Path(__file__).with_name(".env"))
+    env_file = Path(__file__).with_name(".env")
+    load_dotenv(env_file)
     args = parse_args(argv)
+    pm_cli.setup_logging()
     try:
-        pm = PasswordManager(load_key(), args.secret_id)
+        state_file = state_file_path()
+        pm_cli.warn_exposed_files(env_file, state_file,
+                                  extra=[(audit_log_path(), "audit log")])
+        pm = PasswordManager(load_key(), args.secret_id, state_file=state_file)
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return EXIT_ERROR
@@ -52,12 +61,17 @@ def main(argv=None):
 
     try:
         changed = pm.set_password(password)
-    except StateFileError as e:
-        print(f"error: {e}", file=sys.stderr)
+    except (StateFileError, OSError) as e:
+        print(f"error: cannot store password: {e}", file=sys.stderr)
         return EXIT_ERROR
 
     if changed:
         print(f"new password stored for secret {pm.secret_id}")
+        try:
+            audit_event(pm.secret_id, "stored", TOOL)
+        except OSError as e:
+            print(f"warning: cannot write audit log {audit_log_path()}: {e.strerror or e}",
+                  file=sys.stderr)
     else:
         print(f"password unchanged; already stored for secret {pm.secret_id}")
     return EXIT_OK

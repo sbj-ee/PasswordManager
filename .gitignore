@@ -34,3 +34,5 @@ password_state.json
 # Claude Code
 .claude/
 
+password_state.json.lock
+*.key
