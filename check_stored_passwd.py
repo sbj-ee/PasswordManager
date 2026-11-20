@@ -7,7 +7,12 @@ with --secret-id or SS_SECRET_ID.
 TLS certificates are always verified. For a server with a private CA, set
 SS_CA_BUNDLE to the CA certificate (PEM) file.
 
-Exit codes: 0 = unchanged, 1 = changed, 2 = error.
+With --accept, a changed password's fingerprint is stored as the new current
+one, so the next run reports it as unchanged. The run that accepts it still
+exits 1, so a scheduled job still sees the rotation.
+
+Exit codes: 0 = unchanged, 1 = changed (and accepted, with --accept),
+2 = error (including a change that --accept failed to store).
 """
 
 import argparse
@@ -109,6 +114,11 @@ def parse_args(argv=None):
         default=os.environ.get("SS_SECRET_ID"),
         help="Secret Server secret ID (default: $SS_SECRET_ID)",
     )
+    parser.add_argument(
+        "--accept",
+        action="store_true",
+        help="if the password changed, store it as the new current password",
+    )
     args = parser.parse_args(argv)
     if not args.secret_id:
         parser.error("no secret ID: pass --secret-id or set SS_SECRET_ID")
@@ -138,11 +148,22 @@ def main(argv=None):
         return EXIT_ERROR
 
     print(f"secret {pm.secret_id} (user {username}): ", end="")
-    if changed:
-        print("password differs from stored password")
-        return EXIT_CHANGED
-    print("password has not changed")
-    return EXIT_UNCHANGED
+    if not changed:
+        print("password has not changed")
+        return EXIT_UNCHANGED
+
+    print("password differs from stored password")
+    if args.accept:
+        try:
+            pm.set_password(password)
+        except Exception as e:
+            print(
+                f"error: change detected but not accepted: {describe(e)}",
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
+        print(f"accepted new password for secret {pm.secret_id}")
+    return EXIT_CHANGED
 
 
 if __name__ == "__main__":

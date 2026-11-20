@@ -61,6 +61,66 @@ def test_changed_exits_1(env, mocker, capsys):
     assert "Rotated-Pa55word" not in out
 
 
+def test_without_accept_change_is_not_stored(env, mocker):
+    pm = env()
+    pm.set_password("old")
+    fake_secret(mocker, password="new-pw")  # pragma: allowlist secret
+    assert check.main(["--secret-id", SID]) == check.EXIT_CHANGED
+    assert check.main(["--secret-id", SID]) == check.EXIT_CHANGED
+    assert pm.has_password_changed("old") is False
+
+
+def test_accept_stores_change_and_still_exits_1(env, mocker, capsys):
+    pm = env()
+    pm.set_password("old")
+    fake_secret(mocker, password="new-pw")  # pragma: allowlist secret
+    assert check.main(["--secret-id", SID, "--accept"]) == check.EXIT_CHANGED
+    out = capsys.readouterr().out
+    assert f"accepted new password for secret {SID}" in out
+    assert "new-pw" not in out
+    assert pm.has_password_changed("new-pw") is False
+    assert pm.get_last_hash() == pm.fingerprint("old")
+    # Next run sees the accepted password as current
+    assert check.main(["--secret-id", SID, "--accept"]) == check.EXIT_UNCHANGED
+
+
+def test_accept_with_no_change_writes_nothing(env, mocker):
+    pm = env()
+    pm.set_password("current")
+    fake_secret(mocker)
+    save = mocker.spy(PasswordManager, "_save")
+    assert check.main(["--secret-id", SID, "--accept"]) == check.EXIT_UNCHANGED
+    save.assert_not_called()
+    assert pm.get_password_history() == []
+
+
+def test_accept_only_touches_the_requested_secret(env, mocker):
+    env("1").set_password("old")
+    env("2").set_password("old")
+    fake_secret(mocker, password="new-pw")  # pragma: allowlist secret
+    check.main(["--secret-id", "1", "--accept"])
+    assert env("1").has_password_changed("new-pw") is False
+    assert env("2").has_password_changed("old") is False
+
+
+def test_accept_does_not_initialize_an_unknown_secret(env, mocker, capsys):
+    creds = fake_secret(mocker)
+    assert check.main(["--secret-id", SID, "--accept"]) == check.EXIT_ERROR
+    assert "set_stored_password.py" in capsys.readouterr().err
+    assert not env().is_initialized()
+    creds.assert_not_called()
+
+
+def test_accept_failure_exits_2(env, mocker, capsys):
+    env().set_password("old")
+    fake_secret(mocker, password="new-pw")  # pragma: allowlist secret
+    mocker.patch.object(PasswordManager, "_save", side_effect=OSError("disk full"))
+    assert check.main(["--secret-id", SID, "--accept"]) == check.EXIT_ERROR
+    captured = capsys.readouterr()
+    assert "differs" in captured.out
+    assert "change detected but not accepted: disk full" in captured.err
+
+
 def test_compares_against_the_requested_secret_only(env, mocker):
     env("1").set_password("current")
     env("2").set_password("something else")

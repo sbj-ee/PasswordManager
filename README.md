@@ -51,7 +51,10 @@ python set_stored_password.py --secret-id 12330
 # Compare Secret Server's password for that secret against it
 python check_stored_passwd.py --secret-id 12330
 
-# Both default to SS_SECRET_ID when --secret-id is omitted
+# Same, but if it changed, store the new password as current
+python check_stored_passwd.py --secret-id 12330 --accept
+
+# Both scripts default to SS_SECRET_ID when --secret-id is omitted
 python check_stored_passwd.py
 ```
 
@@ -61,11 +64,32 @@ Each secret ID has its own stored fingerprint and history, so run
 | Exit code | `check_stored_passwd.py` | `set_stored_password.py` |
 |-----------|--------------------------|--------------------------|
 | 0 | Password unchanged | Stored (or already current) |
-| 1 | Password changed | — |
+| 1 | Password changed (and, with `--accept`, stored) | — |
 | 2 | Error (config, Secret Server, state file, nothing stored yet) | Error |
 
-The check never updates the stored password. When it reports a change, run
-`set_stored_password.py` with the new password to accept it.
+Without `--accept`, the check never updates the stored password, and keeps
+exiting 1 until you accept the change. Either re-run with `--accept`, or run
+`set_stored_password.py` with the new password.
+
+With `--accept`, a detected change is stored straight from Secret Server (the
+old fingerprint moves to history), so the next run exits 0. The run that
+accepts still exits 1, so a scheduled job sees each rotation exactly once:
+
+```bash
+#!/bin/sh
+# Run from cron: alert once per rotation, and on any failure.
+cd /path/to/PasswordManager || exit 2
+.venv/bin/python check_stored_passwd.py --secret-id 12330 --accept > /tmp/pwcheck.out 2>&1
+case $? in
+  0) ;;  # unchanged
+  1) mail -s "Secret 12330 rotated" ops@example.com < /tmp/pwcheck.out ;;
+  *) mail -s "Secret 12330 check FAILED" ops@example.com < /tmp/pwcheck.out ;;
+esac
+```
+
+If the change can't be stored, the run exits 2 and says so. `--accept` never
+records a first password for a secret; that still needs
+`set_stored_password.py`.
 
 ### TLS
 
