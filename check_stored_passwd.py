@@ -4,20 +4,20 @@ differs from the stored fingerprint.
 Configuration comes from .env (see .env.example). The secret ID can be given
 with --secret-id or SS_SECRET_ID.
 
+TLS certificates are always verified. For a server with a private CA, set
+SS_CA_BUNDLE to the CA certificate (PEM) file.
+
 Exit codes: 0 = unchanged, 1 = changed, 2 = error.
 """
 
 import argparse
-import contextlib
 import os
 import sys
-import warnings
 from pathlib import Path
 
 import requests
-from delinea.secrets.server import DomainPasswordGrantAuthorizer
+from delinea.secrets.server import DomainPasswordGrantAuthorizer, SecretServerError
 from dotenv import load_dotenv
-from urllib3.exceptions import InsecureRequestWarning
 
 from PasswordManager import PasswordManager, StateFileError, load_key
 
@@ -27,50 +27,20 @@ EXIT_ERROR = 2
 
 REQUIRED_SS_VARS = ("SS_URL", "SS_USERNAME", "SS_DOMAIN", "SS_PASSWORD")
 
-old_merge_environment_settings = requests.Session.merge_environment_settings
-
-
-@contextlib.contextmanager
-def no_ssl_verification():
-    """ Turn off SSL verification because private certificates """
-    opened_adapters = set()
-
-    def merge_environment_settings(self, url, proxies, stream, verify, cert):
-        # Verification happens only once per connection so we need to close
-        # all the opened adapters once we're done. Otherwise, the effects of
-        # verify=False persist beyond the end of this context manager.
-        opened_adapters.add(self.get_adapter(url))
-
-        settings = old_merge_environment_settings(self, url, proxies, stream, verify, cert)
-        settings['verify'] = False
-
-        return settings
-
-    requests.Session.merge_environment_settings = merge_environment_settings
-
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter('ignore', InsecureRequestWarning)
-            yield
-    finally:
-        requests.Session.merge_environment_settings = old_merge_environment_settings
-
-        for adapter in opened_adapters:
-            try:
-                adapter.close()
-            except Exception:
-                pass
-
 
 def ss_config(env=None):
     """Read Secret Server settings from the environment.
 
-    Raises ValueError naming any missing variables.
+    Raises ValueError naming any missing variables, or if SS_CA_BUNDLE is set
+    but is not a readable file.
     """
     env = os.environ if env is None else env
     missing = [v for v in REQUIRED_SS_VARS if not env.get(v)]
     if missing:
         raise ValueError(f"missing environment variables: {', '.join(missing)}")
+    ca_bundle = env.get("SS_CA_BUNDLE") or None
+    if ca_bundle and not os.path.isfile(ca_bundle):
+        raise ValueError(f"SS_CA_BUNDLE file not found: {ca_bundle}")
     base_url = env["SS_URL"].rstrip("/")
     return {
         "base_url": base_url,
@@ -78,18 +48,51 @@ def ss_config(env=None):
         "username": env["SS_USERNAME"],
         "domain": env["SS_DOMAIN"],
         "password": env["SS_PASSWORD"],
+        "ca_bundle": ca_bundle,
     }
+
+
+def describe(exc):
+    """Readable text for an exception.
+
+    SecretServerError keeps its text in ``.message`` (sometimes a Response
+    object) and leaves ``str(exc)`` empty.
+    """
+    text = str(getattr(exc, "message", None) or exc)
+    return text or type(exc).__name__
+
+
+def use_ca_bundle(ca_bundle):
+    """Make the Delinea SDK's own requests trust ``ca_bundle``.
+
+    The SDK calls ``requests.get``/``requests.post`` itself (health check and
+    token request) with no way to pass ``verify``, but requests honors
+    REQUESTS_CA_BUNDLE for those calls.
+    """
+    if ca_bundle:
+        os.environ["REQUESTS_CA_BUNDLE"] = ca_bundle
 
 
 def get_secret_creds(sid, cfg):
     """Return (username, password) for a secret ID."""
-    with no_ssl_verification():
-        authorizer = DomainPasswordGrantAuthorizer(
-            cfg["base_url"], cfg["username"], cfg["domain"], cfg["password"]
-        )
-        resp = requests.get(
-            f"{cfg['api_url']}/secrets/{sid}", headers=authorizer.headers(), timeout=30
-        )
+    authorizer = DomainPasswordGrantAuthorizer(
+        cfg["base_url"], cfg["username"], cfg["domain"], cfg["password"]
+    )
+    try:
+        headers = authorizer.headers()
+    except SecretServerError as e:
+        hint = ""
+        message = describe(e)
+        if "detect server type" in message and not cfg["ca_bundle"]:
+            # The SDK's health check swallows TLS errors and reports this instead.
+            hint = " (if the server uses a private CA, set SS_CA_BUNDLE)"
+        raise RuntimeError(f"Secret Server login failed: {message}{hint}") from e
+    resp = requests.get(
+        f"{cfg['api_url']}/secrets/{sid}",
+        headers=headers,
+        timeout=30,
+        verify=cfg["ca_bundle"] or True,
+    )
     if resp.status_code not in (200, 304):
         raise RuntimeError(f"Secret Server returned HTTP {resp.status_code}")
     items = {x.get("slug"): x.get("itemValue") for x in resp.json().get("items", [])}
@@ -118,17 +121,23 @@ def main(argv=None):
     args = parse_args(argv)
 
     try:
-        pm = PasswordManager(load_key())
+        pm = PasswordManager(load_key(), args.secret_id)
         if not pm.is_initialized():
-            raise RuntimeError("no password stored yet; run set_stored_password.py first")
+            raise RuntimeError(
+                f"no password stored for secret {pm.secret_id}; "
+                f"run set_stored_password.py --secret-id {pm.secret_id} first"
+            )
         cfg = ss_config()
-        username, password = get_secret_creds(args.secret_id, cfg)
+        use_ca_bundle(cfg["ca_bundle"])
+        username, password = get_secret_creds(pm.secret_id, cfg)
         changed = pm.has_password_changed(password)
-    except (ValueError, RuntimeError, StateFileError, requests.RequestException) as e:
-        print(f"error: {e}", file=sys.stderr)
+    except Exception as e:
+        # Any failure must exit 2, never fall through to Python's default
+        # exit status 1, which would read as "password changed".
+        print(f"error: {describe(e)}", file=sys.stderr)
         return EXIT_ERROR
 
-    print(f"secret {args.secret_id} (user {username}): ", end="")
+    print(f"secret {pm.secret_id} (user {username}): ", end="")
     if changed:
         print("password differs from stored password")
         return EXIT_CHANGED
