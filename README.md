@@ -18,11 +18,16 @@ that key.
 
 ## Installation
 
+Needs Python 3.12 or newer on Linux or macOS.
+
 ```bash
-/Library/Frameworks/Python.framework/Versions/3.14/bin/python3 -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt        # add -dev for tests
+pip install -r requirements.txt        # requirements-dev.txt for tests
 ```
+
+Every package, including indirect dependencies, is pinned by version and hash,
+so `pip` refuses anything that differs from what was tested.
 
 ## Configuration
 
@@ -39,7 +44,8 @@ python3 -c "import secrets; print(secrets.token_hex(32))"   # paste into PASSWOR
 | `PM_STATE_FILE` | State file. Optional; defaults to `password_state.json` next to the code |
 | `PM_AUDIT_LOG` | Audit log. Optional; defaults to `audit.log` next to the code |
 | `SS_URL` | Secret Server base URL; must be `https://`, e.g. `https://ss.example.com/SecretServer` |
-| `SS_USERNAME`, `SS_DOMAIN`, `SS_PASSWORD` | Credentials used to log in to Secret Server |
+| `SS_USERNAME`, `SS_PASSWORD` | Credentials used to log in to Secret Server |
+| `SS_DOMAIN` | Domain of that account. Leave empty for a local account |
 | `SS_SECRET_ID` | Default secret ID, digits only, for both scripts (or pass `--secret-id`) |
 | `SS_CA_BUNDLE` | CA certificate (PEM) for a server with a private CA. Optional |
 | `SS_API_URL` | Optional; defaults to `$SS_URL/api/v1`. Must be `https://` on the same host and port as `SS_URL` |
@@ -72,6 +78,12 @@ python check_stored_passwd.py --secret-id 12330 --accept
 # Also show the secret's username and the CA bundle in use
 python check_stored_passwd.py --secret-id 12330 --verbose
 
+# Check several secrets with one login
+python check_stored_passwd.py --secret-id 12330 12331 12332
+
+# The password is in a field with a slug other than "password"
+python check_stored_passwd.py --secret-id 12330 --field api-key
+
 # Both scripts default to SS_SECRET_ID when --secret-id is omitted
 python check_stored_passwd.py
 ```
@@ -86,6 +98,14 @@ secret ID has its own stored fingerprint and history, so run
 | 1 | Password changed, **not** accepted (no `--accept`) | — |
 | 2 | Error (config, Secret Server, state file, nothing stored yet, a change `--accept` couldn't store or audit) | Error |
 | 3 | Password changed **and accepted** (`--accept`) | — |
+
+With several secrets, each one is checked even if another fails, and the exit
+code is the most urgent result: 2, then 1, then 3, then 0. The output has a
+line for each secret, so read it to see which ones a code refers to.
+
+Each secret has one stored fingerprint, whichever field it came from, so always
+check a given secret with the same `--field`. `--field` applies to every secret
+in the run.
 
 Without `--accept`, the check never updates the stored password, and keeps
 exiting 1 until you accept the change. Either re-run with `--accept`, or run
@@ -273,7 +293,17 @@ pytest
 ```
 
 Tests use temporary state files and mock Secret Server; no network access or
-`.env` is needed.
+`.env` is needed. CI also runs `ruff check .` and `mypy`.
+
+To change a dependency, edit `requirements.in` or `requirements-dev.in`, then
+regenerate the pinned files with [uv](https://docs.astral.sh/uv/):
+
+```bash
+uv pip compile --universal --python-version 3.12 --generate-hashes requirements.in -o requirements.txt
+uv pip compile --universal --python-version 3.12 --generate-hashes requirements-dev.in -o requirements-dev.txt
+```
+
+Add `--upgrade` to move everything to the latest versions.
 
 ## Continuous integration
 
@@ -282,7 +312,7 @@ Actions are pinned by commit SHA and run with read-only repository access.
 
 | Workflow | File | What it does |
 |----------|------|--------------|
-| Tests | `.github/workflows/tests.yml` | Installs `requirements-dev.txt` on Python 3.14 and runs `pytest` with coverage |
+| Tests | `.github/workflows/tests.yml` | Runs `pytest` with coverage on Python 3.12, 3.13 and 3.14, and `ruff` and `mypy` |
 | Secret Detection | `.github/workflows/detect-secrets.yml` | `gitleaks` (pinned, checksum-verified) scans the full git history; `detect-secrets` 1.5.0 scans the tree and fails on anything not in `.secrets.baseline` |
 
 The same detect-secrets scan runs locally as a pre-commit hook. After cloning,

@@ -101,6 +101,8 @@ class HmacKey(bytes):
     form is kept (as ``legacy``) only to recognise and upgrade those entries.
     """
 
+    legacy: bytes
+
     def __new__(cls, key, legacy=None):
         obj = super().__new__(cls, key)
         obj.legacy = bytes(key) if legacy is None else bytes(legacy)
@@ -164,12 +166,10 @@ def load_key(env=None):
                     f"{KEY_FILE_ENV_VAR} {path} is accessible by group/others "
                     f"(mode {stat.S_IMODE(st.st_mode):04o}); run: chmod 600 {path}"
                 )
-            with os.fdopen(fd, "r", encoding="utf-8") as f:
-                fd = None
+            with os.fdopen(fd, "r", encoding="utf-8", closefd=False) as f:
                 text = f.read()
         finally:
-            if fd is not None:
-                os.close(fd)
+            os.close(fd)
         # Version 1 fingerprints are keyed with the raw text, so the newline an
         # editor or echo adds must not become part of it.
         return decode_key(text.rstrip("\r\n"), source=KEY_FILE_ENV_VAR)

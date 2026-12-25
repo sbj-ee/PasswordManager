@@ -1,8 +1,7 @@
-"""Fetch a secret from Delinea Secret Server and report whether its password
-differs from the stored fingerprint.
+"""Report whether passwords in Delinea Secret Server differ from the stored ones.
 
-Configuration comes from .env (see .env.example). The secret ID (digits only)
-can be given with --secret-id or SS_SECRET_ID.
+Configuration comes from .env (see .env.example). Secret IDs (digits only) can
+be given with --secret-id, which takes several, or SS_SECRET_ID.
 
 SS_URL (and SS_API_URL, if set) must be https:// URLs on the same host and
 port. TLS certificates are always verified. For a server with a private CA,
@@ -16,6 +15,8 @@ are appended to the audit log (PM_AUDIT_LOG, default audit.log).
 
 Exit codes: 0 = unchanged, 1 = changed (not accepted), 2 = error (including
 a change that --accept failed to store or audit), 3 = changed and accepted.
+With several secrets, every one is checked and the most urgent result is
+returned: 2, then 1, then 3, then 0.
 """
 
 import argparse
@@ -28,6 +29,8 @@ EXIT_UNCHANGED = 0
 EXIT_CHANGED = 1
 EXIT_ERROR = 2
 EXIT_ACCEPTED = 3
+# Most urgent first: the exit code for a run that checked several secrets.
+EXIT_PRIORITY = (EXIT_ERROR, EXIT_CHANGED, EXIT_ACCEPTED, EXIT_UNCHANGED)
 
 try:
     import requests
@@ -38,6 +41,7 @@ try:
         SecretServerError,
     )
     from dotenv import load_dotenv
+
     import pm_cli
     from PasswordManager import (
         PasswordManager,
@@ -54,7 +58,7 @@ except ImportError as e:
     sys.exit(EXIT_ERROR)
 
 TOOL = "check_stored_passwd"
-REQUIRED_SS_VARS = ("SS_URL", "SS_USERNAME", "SS_DOMAIN", "SS_PASSWORD")
+REQUIRED_SS_VARS = ("SS_URL", "SS_USERNAME", "SS_PASSWORD")
 INHERITED_CA_VARS = ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE")
 
 
@@ -99,7 +103,7 @@ def ss_config(env=None):
         "base_url": base_url,
         "api_url": api_url,
         "username": env["SS_USERNAME"],
-        "domain": env["SS_DOMAIN"],
+        "domain": env.get("SS_DOMAIN") or None,  # None: a local account
         "password": env["SS_PASSWORD"],
         "ca_bundle": ca_bundle,
     }
@@ -140,7 +144,7 @@ def use_ca_bundle(ca_bundle, environ=None):
                 "to trust a private CA",
                 file=sys.stderr,
             )
-    return requests.certs.where()
+    return requests.certs.where()  # type: ignore[attr-defined]  # missing from the stubs
 
 
 class NoRedirectAuthorizer(DomainPasswordGrantAuthorizer):
@@ -164,13 +168,13 @@ class NoRedirectAuthorizer(DomainPasswordGrantAuthorizer):
             raise SecretServerError("the token endpoint returned a non-JSON response") from e
 
 
-def get_secret_creds(sid, cfg):
-    """Return (username, password) for a secret ID."""
+def login(cfg):
+    """Log in to Secret Server; returns the headers for authenticated requests."""
     authorizer = NoRedirectAuthorizer(
         cfg["base_url"], cfg["username"], cfg["domain"], cfg["password"]
     )
     try:
-        headers = authorizer.headers()
+        return authorizer.headers()
     except SecretServerError as e:
         hint = ""
         message = describe(e)
@@ -178,6 +182,14 @@ def get_secret_creds(sid, cfg):
             # The SDK's health check swallows TLS errors and reports this instead.
             hint = " (if the server uses a private CA, set SS_CA_BUNDLE)"
         raise RuntimeError(f"Secret Server login failed: {message}{hint}") from e
+
+
+def get_secret_creds(sid, cfg, headers, field="password"):
+    """Return (username, password) for a secret ID.
+
+    ``field`` is the slug of the field holding the password. The username is
+    None if the secret has no "username" field.
+    """
     resp = requests.get(
         f"{cfg['api_url']}/secrets/{sid}",
         headers=headers,
@@ -192,19 +204,27 @@ def get_secret_creds(sid, cfg):
     except ValueError as e:
         raise RuntimeError("Secret Server returned a response that is not JSON") from e
     items = {x.get("slug"): x.get("itemValue") for x in body.get("items", [])}
-    username, password = items.get("username"), items.get("password")
-    if not username or not password:
-        raise RuntimeError(f"secret {sid} is missing a username or password field")
-    return username, password
+    if field not in items:
+        slugs = ", ".join(sorted(s for s in items if s)) or "none"
+        raise RuntimeError(f"secret {sid} is missing the field {field!r} (it has: {slugs})")
+    if not items[field]:
+        raise RuntimeError(f"secret {sid} has an empty {field!r} field")
+    return items.get("username"), items[field]
 
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    pm_cli.add_secret_id_argument(parser)
+    pm_cli.add_secret_id_argument(parser, multiple=True)
     parser.add_argument(
         "--accept",
         action="store_true",
         help="if the password changed, store it as the new current password (exit 3)",
+    )
+    parser.add_argument(
+        "--field",
+        default="password",
+        metavar="SLUG",
+        help="slug of the secret field holding the password (default: password)",
     )
     parser.add_argument(
         "-v", "--verbose",
@@ -212,7 +232,7 @@ def parse_args(argv=None):
         help="also print the secret's username and the CA bundle in use",
     )
     args = parser.parse_args(argv)
-    return pm_cli.finish_secret_id(parser, args)
+    return pm_cli.finish_secret_id(parser, args, multiple=True)
 
 
 def _audit(sid, event):
@@ -224,6 +244,44 @@ def _audit(sid, event):
     return None
 
 
+def _check(pm, username, password, accept):
+    """Compare one fetched password, report it, and return its exit code."""
+    changed = pm.has_password_changed(password)
+    who = f" (user {username})" if username else ""
+    print(f"secret {pm.secret_id}{who}: ", end="")
+    if not changed:
+        print("password has not changed")
+        return EXIT_UNCHANGED
+
+    print("password differs from stored password")
+    if not accept:
+        problem = _audit(pm.secret_id, "changed")
+        if problem:
+            print(f"warning: {problem}", file=sys.stderr)
+        return EXIT_CHANGED
+
+    try:
+        stored = pm.set_password(password)
+    except Exception as e:
+        print(f"error: change detected but not accepted: {describe(e)}", file=sys.stderr)
+        problem = _audit(pm.secret_id, "accept_failed")
+        if problem:
+            print(f"warning: {problem}", file=sys.stderr)
+        return EXIT_ERROR
+    if not stored:
+        # An overlapping run stored it after we compared, and reports it.
+        print(f"secret {pm.secret_id}: already accepted by another run")
+        return EXIT_UNCHANGED
+    print(f"accepted new password for secret {pm.secret_id}")
+    problem = _audit(pm.secret_id, "accepted")
+    if problem:
+        # The change is stored but unrecorded: make the run fail loudly so
+        # the scheduler alerts instead of the rotation going unnoticed.
+        print(f"error: change accepted but not audited: {problem}", file=sys.stderr)
+        return EXIT_ERROR
+    return EXIT_ACCEPTED
+
+
 def _run(argv):
     env_file = Path(__file__).with_name(".env")
     load_dotenv(env_file)
@@ -233,48 +291,40 @@ def _run(argv):
     state_file = state_file_path()
     pm_cli.warn_exposed_files(env_file, state_file,
                               extra=[(audit_log_path(), "audit log")])
-    pm = PasswordManager(load_key(), args.secret_id, state_file=state_file)
-    if not pm.is_initialized():
-        raise RuntimeError(
-            f"no password stored for secret {pm.secret_id}; "
-            f"run set_stored_password.py --secret-id {pm.secret_id} first"
-        )
-    cfg = ss_config()
-    bundle = use_ca_bundle(cfg["ca_bundle"])
-    if args.verbose:
-        print(f"tls: verifying Secret Server certificate with {bundle}", file=sys.stderr)
-    username, password = get_secret_creds(pm.secret_id, cfg)
-    changed = pm.has_password_changed(password)
+    key = load_key()
+    results = []
 
-    who = f" (user {username})" if args.verbose else ""
-    print(f"secret {pm.secret_id}{who}: ", end="")
-    if not changed:
-        print("password has not changed")
-        return EXIT_UNCHANGED
+    def failed(sid, exc):
+        # One secret's failure must not stop the others being checked.
+        print(f"error: secret {sid}: {describe(exc)}", file=sys.stderr)
+        results.append(EXIT_ERROR)
 
-    print("password differs from stored password")
-    if not args.accept:
-        problem = _audit(pm.secret_id, "changed")
-        if problem:
-            print(f"warning: {problem}", file=sys.stderr)
-        return EXIT_CHANGED
+    ready = []
+    for sid in args.secret_id:
+        try:
+            pm = PasswordManager(key, sid, state_file=state_file)
+            if not pm.is_initialized():
+                raise RuntimeError(
+                    f"no password stored; run set_stored_password.py --secret-id {sid} first"
+                )
+            ready.append(pm)
+        except Exception as e:
+            failed(sid, e)
 
-    try:
-        pm.set_password(password)
-    except Exception as e:
-        print(f"error: change detected but not accepted: {describe(e)}", file=sys.stderr)
-        problem = _audit(pm.secret_id, "accept_failed")
-        if problem:
-            print(f"warning: {problem}", file=sys.stderr)
-        return EXIT_ERROR
-    print(f"accepted new password for secret {pm.secret_id}")
-    problem = _audit(pm.secret_id, "accepted")
-    if problem:
-        # The change is stored but unrecorded: make the run fail loudly so
-        # the scheduler alerts instead of the rotation going unnoticed.
-        print(f"error: change accepted but not audited: {problem}", file=sys.stderr)
-        return EXIT_ERROR
-    return EXIT_ACCEPTED
+    if ready:  # don't log in with nothing to check
+        cfg = ss_config()
+        bundle = use_ca_bundle(cfg["ca_bundle"])
+        if args.verbose:
+            print(f"tls: verifying Secret Server certificate with {bundle}", file=sys.stderr)
+        headers = login(cfg)
+        for pm in ready:
+            try:
+                username, password = get_secret_creds(pm.secret_id, cfg, headers, args.field)
+                results.append(_check(pm, username if args.verbose else None, password,
+                                      args.accept))
+            except Exception as e:
+                failed(pm.secret_id, e)
+    return min(results, key=EXIT_PRIORITY.index)
 
 
 def main(argv=None):

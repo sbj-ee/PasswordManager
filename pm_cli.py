@@ -22,20 +22,42 @@ def secret_id(value):
     return value.lstrip("0") or "0"
 
 
-def add_secret_id_argument(parser):
-    parser.add_argument(
-        "--secret-id",
-        default=os.environ.get("SS_SECRET_ID"),
-        help="Secret Server secret ID, digits only (default: $SS_SECRET_ID)",
-    )
+def add_secret_id_argument(parser, multiple=False):
+    """Add --secret-id; with ``multiple`` it takes several IDs and may be repeated."""
+    if multiple:
+        parser.add_argument(
+            "--secret-id",
+            nargs="+",
+            action="extend",
+            metavar="ID",
+            help="Secret Server secret IDs, digits only (default: $SS_SECRET_ID)",
+        )
+    else:
+        parser.add_argument(
+            "--secret-id",
+            metavar="ID",
+            help="Secret Server secret ID, digits only (default: $SS_SECRET_ID)",
+        )
 
 
-def finish_secret_id(parser, args):
-    """Validate --secret-id / SS_SECRET_ID (argparse skips type= for env defaults)."""
-    if not args.secret_id:
+def finish_secret_id(parser, args, multiple=False):
+    """Apply the SS_SECRET_ID default and validate.
+
+    ``args.secret_id`` becomes a string or, with ``multiple`` (which must match
+    add_secret_id_argument), a list without duplicates.
+    """
+    given = args.secret_id
+    if given is None:
+        given = os.environ.get("SS_SECRET_ID")
+        if given and multiple:
+            given = [given]
+    if not given:
         parser.error("no secret ID: pass --secret-id or set SS_SECRET_ID")
     try:
-        args.secret_id = secret_id(args.secret_id)
+        if multiple:
+            args.secret_id = list(dict.fromkeys(secret_id(v) for v in given))
+        else:
+            args.secret_id = secret_id(given)
     except argparse.ArgumentTypeError as e:
         parser.error(f"--secret-id/SS_SECRET_ID: {e}")
     return args

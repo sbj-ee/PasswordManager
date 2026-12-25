@@ -17,6 +17,7 @@ EXIT_ERROR = 2
 
 try:
     from dotenv import load_dotenv
+
     import pm_cli
     from PasswordManager import (
         PasswordManager,

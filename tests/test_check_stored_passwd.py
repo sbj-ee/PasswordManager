@@ -37,6 +37,7 @@ def env(monkeypatch, tmp_path, mocker):
     Returns a factory for PasswordManagers sharing the test's state file.
     """
     mocker.patch.object(check, "load_dotenv")
+    mocker.patch.object(check, "login", return_value={"Authorization": "Bearer t"})
     for var in (*SS_ENV, "SS_API_URL", "SS_SECRET_ID", "SS_CA_BUNDLE",
                 "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", KEY_ENV_VAR, KEY_FILE_ENV_VAR):
         monkeypatch.delenv(var, raising=False)
@@ -265,6 +266,10 @@ def authorizer(mocker):
     return auth
 
 
+def fetch(cfg, **kwargs):
+    return check.get_secret_creds("7", cfg, check.login(cfg), **kwargs)
+
+
 OK_ITEMS = [
     {"slug": "username", "itemValue": "svc_app"},
     {"slug": "password", "itemValue": "s3cret"},  # pragma: allowlist secret
@@ -274,13 +279,13 @@ OK_ITEMS = [
 
 def test_get_secret_creds_parses_items(authorizer, mocker):
     get = mocker.patch.object(check.requests, "get", return_value=FakeResponse(200, OK_ITEMS))
-    assert check.get_secret_creds("7", check.ss_config(SS_ENV)) == ("svc_app", "s3cret")
+    assert fetch(check.ss_config(SS_ENV)) == ("svc_app", "s3cret")
     assert get.call_args.args[0] == "https://ss.example.com/SecretServer/api/v1/secrets/7"
 
 
 def test_get_secret_creds_verifies_tls_by_default(authorizer, mocker):
     get = mocker.patch.object(check.requests, "get", return_value=FakeResponse(200, OK_ITEMS))
-    check.get_secret_creds("7", check.ss_config(SS_ENV))
+    fetch(check.ss_config(SS_ENV))
     assert get.call_args.kwargs["verify"] is True
 
 
@@ -288,7 +293,7 @@ def test_get_secret_creds_uses_ca_bundle(authorizer, mocker, tmp_path):
     ca = tmp_path / "ca.pem"
     ca.write_text("x")
     get = mocker.patch.object(check.requests, "get", return_value=FakeResponse(200, OK_ITEMS))
-    check.get_secret_creds("7", check.ss_config({**SS_ENV, "SS_CA_BUNDLE": str(ca)}))
+    fetch(check.ss_config({**SS_ENV, "SS_CA_BUNDLE": str(ca)}))
     assert get.call_args.kwargs["verify"] == str(ca)
 
 
@@ -296,12 +301,12 @@ def test_get_secret_creds_uses_ca_bundle(authorizer, mocker, tmp_path):
 def test_get_secret_creds_only_accepts_200(authorizer, mocker, status):
     mocker.patch.object(check.requests, "get", return_value=FakeResponse(status, OK_ITEMS))
     with pytest.raises(RuntimeError, match=str(status)):
-        check.get_secret_creds("7", check.ss_config(SS_ENV))
+        fetch(check.ss_config(SS_ENV))
 
 
 def test_get_secret_creds_does_not_follow_redirects(authorizer, mocker):
     get = mocker.patch.object(check.requests, "get", return_value=FakeResponse(200, OK_ITEMS))
-    check.get_secret_creds("7", check.ss_config(SS_ENV))
+    fetch(check.ss_config(SS_ENV))
     assert get.call_args.kwargs["allow_redirects"] is False
 
 
@@ -310,13 +315,13 @@ def test_get_secret_creds_non_json(authorizer, mocker):
     resp.json = mocker.Mock(side_effect=ValueError("bad"))
     mocker.patch.object(check.requests, "get", return_value=resp)
     with pytest.raises(RuntimeError, match="not JSON"):
-        check.get_secret_creds("7", check.ss_config(SS_ENV))
+        fetch(check.ss_config(SS_ENV))
 
 
 def test_get_secret_creds_missing_password(authorizer, mocker):
     mocker.patch.object(check.requests, "get", return_value=FakeResponse(200, OK_ITEMS[:1]))
     with pytest.raises(RuntimeError, match="missing"):
-        check.get_secret_creds("7", check.ss_config(SS_ENV))
+        fetch(check.ss_config(SS_ENV))
 
 
 def test_login_failure_hints_at_ca_bundle(authorizer):
@@ -324,7 +329,7 @@ def test_login_failure_hints_at_ca_bundle(authorizer):
         "Unable to detect server type via health check endpoints."
     )
     with pytest.raises(RuntimeError, match="SS_CA_BUNDLE"):
-        check.get_secret_creds("7", check.ss_config(SS_ENV))
+        fetch(check.ss_config(SS_ENV))
 
 
 @pytest.mark.parametrize("exc, text", [
@@ -377,13 +382,12 @@ def test_ss_url_explicit_default_port_is_same_host():
     assert cfg["api_url"] == "https://ss.example.com/SS/api/v1"
 
 
-def test_http_ss_url_exits_2_before_login(env, monkeypatch, mocker, capsys):
+def test_http_ss_url_exits_2_before_login(env, monkeypatch, capsys):
     env().set_password("current")
     monkeypatch.setenv("SS_URL", "http://ss.example.com/SecretServer")
-    auth = mocker.patch.object(check, "NoRedirectAuthorizer")
     assert check.main(["--secret-id", SID]) == check.EXIT_ERROR
     assert "https://" in capsys.readouterr().err
-    auth.assert_not_called()
+    check.login.assert_not_called()
 
 
 # -- #4 exit codes and audit log -------------------------------------------------
@@ -671,3 +675,110 @@ def test_missing_dependency_exits_2(monkeypatch, capsys):
     assert "virtual environment" in capsys.readouterr().err
     with pytest.raises(ImportError):
         runpy.run_path(check.__file__, run_name="imported")
+
+
+# -- several secrets in one run --------------------------------------------------
+
+
+def test_several_secrets_use_one_login(env, mocker, capsys):
+    for sid in ("1", "2", "3"):
+        env(sid).set_password("current")
+    creds = fake_secret(mocker)
+    assert check.main(["--secret-id", "1", "02", "--secret-id", "3", "1"]) == 0
+    assert [c.args[0] for c in creds.call_args_list] == ["1", "2", "3"]
+    check.login.assert_called_once()
+    assert capsys.readouterr().out.count("has not changed") == 3
+
+
+def run_mixed(env, mocker, passwords, *args):
+    """Check secrets whose stored password is "old"; None means the fetch fails."""
+    for sid in passwords:
+        env(sid).set_password("old")
+
+    def get(sid, *_):
+        if passwords[sid] is None:
+            raise RuntimeError("HTTP 403")
+        return "svc_app", passwords[sid]
+
+    mocker.patch.object(check, "get_secret_creds", side_effect=get)
+    return check.main(["--secret-id", *passwords, *args])
+
+
+def test_one_failure_does_not_stop_the_others(env, mocker, capsys, tmp_path):
+    code = run_mixed(env, mocker, {"1": None, "2": "new", "3": "old"}, "--accept")
+    assert code == check.EXIT_ERROR
+    captured = capsys.readouterr()
+    assert "error: secret 1: HTTP 403" in captured.err
+    assert "accepted new password for secret 2" in captured.out
+    assert "secret 3: password has not changed" in captured.out
+    assert [r["secret_id"] for r in audit_records(tmp_path)] == ["2"]
+
+
+def test_uninitialised_secret_does_not_stop_the_others(env, mocker, capsys):
+    env("2").set_password("current")
+    creds = fake_secret(mocker)
+    assert check.main(["--secret-id", "1", "2"]) == check.EXIT_ERROR
+    assert [c.args[0] for c in creds.call_args_list] == ["2"]
+    assert "secret 2: password has not changed" in capsys.readouterr().out
+
+
+def test_combined_exit_codes(env, mocker):
+    assert run_mixed(env, mocker, {"1": "old", "2": "new"}) == check.EXIT_CHANGED
+    assert run_mixed(env, mocker, {"3": "old", "4": "new"}, "--accept") == check.EXIT_ACCEPTED
+    assert sorted(check.EXIT_PRIORITY) == [0, 1, 2, 3]
+    assert min([0, 3, 1], key=check.EXIT_PRIORITY.index) == check.EXIT_CHANGED
+
+
+# -- overlapping --accept runs ---------------------------------------------------
+
+
+def test_change_accepted_by_an_overlapping_run_is_reported_once(env, mocker, capsys, tmp_path):
+    env().set_password("old")
+    fake_secret(mocker, password="new-pw")  # pragma: allowlist secret
+    real = PasswordManager.has_password_changed
+
+    def compare_then_lose_race(self, password):
+        changed = real(self, password)
+        env().set_password(password)  # the other run accepts it first
+        return changed
+
+    mocker.patch.object(PasswordManager, "has_password_changed", compare_then_lose_race)
+    assert check.main(["--secret-id", SID, "--accept"]) == check.EXIT_UNCHANGED
+    assert "already accepted by another run" in capsys.readouterr().out
+    assert audit_records(tmp_path) == []
+    assert len(env().get_password_history()) == 1
+
+
+# -- field names and local accounts ----------------------------------------------
+
+
+def test_custom_field(authorizer, mocker):
+    items = [{"slug": "api-key", "itemValue": "k3y"}]
+    mocker.patch.object(check.requests, "get", return_value=FakeResponse(200, items))
+    assert fetch(check.ss_config(SS_ENV), field="api-key") == (None, "k3y")
+    with pytest.raises(RuntimeError, match=r"missing the field 'password' \(it has: api-key\)"):
+        fetch(check.ss_config(SS_ENV))
+
+
+def test_empty_field(authorizer, mocker):
+    items = [{"slug": "password", "itemValue": ""}]
+    mocker.patch.object(check.requests, "get", return_value=FakeResponse(200, items))
+    with pytest.raises(RuntimeError, match="empty"):
+        fetch(check.ss_config(SS_ENV))
+
+
+def test_field_option_is_passed_on(env, mocker):
+    env().set_password("current")
+    creds = fake_secret(mocker)
+    check.main(["--secret-id", SID, "--field", "api-key"])
+    assert creds.call_args.args[3] == "api-key"
+
+
+def test_local_account_sends_no_domain(mocker):
+    cfg = check.ss_config({k: v for k, v in SS_ENV.items() if k != "SS_DOMAIN"})
+    mocker.patch.object(check.NoRedirectAuthorizer, "_validate_health_endpoint",
+                        return_value=True)
+    grant = mocker.patch.object(check.NoRedirectAuthorizer, "get_access_grant",
+                                return_value={"access_token": "t", "expires_in": 60})
+    check.login(cfg)
+    assert "domain" not in grant.call_args.args[1]
