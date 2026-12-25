@@ -12,20 +12,26 @@ import sys
 from getpass import getpass
 from pathlib import Path
 
-from dotenv import load_dotenv
-
-import pm_cli
-from PasswordManager import (
-    PasswordManager,
-    StateFileError,
-    audit_event,
-    audit_log_path,
-    load_key,
-    state_file_path,
-)
-
 EXIT_OK = 0
 EXIT_ERROR = 2
+
+try:
+    from dotenv import load_dotenv
+    import pm_cli
+    from PasswordManager import (
+        PasswordManager,
+        StateFileError,
+        audit_event,
+        audit_log_path,
+        load_key,
+        state_file_path,
+    )
+except ImportError as e:
+    if __name__ != "__main__":
+        raise
+    # An uncaught exception would exit 1, not the documented 2.
+    print(f"error: {e} (is the virtual environment active?)", file=sys.stderr)
+    sys.exit(EXIT_ERROR)
 
 TOOL = "set_stored_password"
 
@@ -37,7 +43,7 @@ def parse_args(argv=None):
     return pm_cli.finish_secret_id(parser, args)
 
 
-def main(argv=None):
+def _run(argv):
     env_file = Path(__file__).with_name(".env")
     load_dotenv(env_file)
     args = parse_args(argv)
@@ -75,6 +81,15 @@ def main(argv=None):
     else:
         print(f"password unchanged; already stored for secret {pm.secret_id}")
     return EXIT_OK
+
+
+def main(argv=None):
+    """Return EXIT_OK or EXIT_ERROR."""
+    try:
+        return _run(argv)
+    except Exception as e:
+        print(f"error: {e or type(e).__name__}", file=sys.stderr)
+        return EXIT_ERROR
 
 
 if __name__ == "__main__":

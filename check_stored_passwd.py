@@ -24,24 +24,34 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import requests
-import requests.certs
-from delinea.secrets.server import DomainPasswordGrantAuthorizer, SecretServerError
-from dotenv import load_dotenv
-
-import pm_cli
-from PasswordManager import (
-    PasswordManager,
-    audit_event,
-    audit_log_path,
-    load_key,
-    state_file_path,
-)
-
 EXIT_UNCHANGED = 0
 EXIT_CHANGED = 1
 EXIT_ERROR = 2
 EXIT_ACCEPTED = 3
+
+try:
+    import requests
+    import requests.certs
+    from delinea.secrets.server import (
+        DomainPasswordGrantAuthorizer,
+        SecretServer,
+        SecretServerError,
+    )
+    from dotenv import load_dotenv
+    import pm_cli
+    from PasswordManager import (
+        PasswordManager,
+        audit_event,
+        audit_log_path,
+        load_key,
+        state_file_path,
+    )
+except ImportError as e:
+    if __name__ != "__main__":
+        raise
+    # An uncaught exception would exit 1, which means "password changed".
+    print(f"error: {e} (is the virtual environment active?)", file=sys.stderr)
+    sys.exit(EXIT_ERROR)
 
 TOOL = "check_stored_passwd"
 REQUIRED_SS_VARS = ("SS_URL", "SS_USERNAME", "SS_DOMAIN", "SS_PASSWORD")
@@ -133,9 +143,30 @@ def use_ca_bundle(ca_bundle, environ=None):
     return requests.certs.where()
 
 
+class NoRedirectAuthorizer(DomainPasswordGrantAuthorizer):
+    """The SDK's login, but never following a redirect.
+
+    The SDK's own token request follows them, and a 307/308 re-sends the
+    body, username and password included, to whatever host it names.
+    """
+
+    @staticmethod
+    def get_access_grant(token_url, grant_request):
+        response = requests.post(token_url, grant_request, timeout=60, allow_redirects=False)
+        if 300 <= response.status_code < 400:
+            raise SecretServerError(
+                f"refusing to follow a redirect (HTTP {response.status_code}) from the "
+                f"token endpoint; check SS_URL"
+            )
+        try:
+            return SecretServer.process(response).json()
+        except ValueError as e:  # HTTP 200 with an HTML error page
+            raise SecretServerError("the token endpoint returned a non-JSON response") from e
+
+
 def get_secret_creds(sid, cfg):
     """Return (username, password) for a secret ID."""
-    authorizer = DomainPasswordGrantAuthorizer(
+    authorizer = NoRedirectAuthorizer(
         cfg["base_url"], cfg["username"], cfg["domain"], cfg["password"]
     )
     try:
@@ -193,34 +224,27 @@ def _audit(sid, event):
     return None
 
 
-def main(argv=None):
-    """Return EXIT_UNCHANGED, EXIT_CHANGED, EXIT_ACCEPTED, or EXIT_ERROR."""
+def _run(argv):
     env_file = Path(__file__).with_name(".env")
     load_dotenv(env_file)
     args = parse_args(argv)
     pm_cli.setup_logging(args.verbose)
 
-    try:
-        state_file = state_file_path()
-        pm_cli.warn_exposed_files(env_file, state_file,
-                                  extra=[(audit_log_path(), "audit log")])
-        pm = PasswordManager(load_key(), args.secret_id, state_file=state_file)
-        if not pm.is_initialized():
-            raise RuntimeError(
-                f"no password stored for secret {pm.secret_id}; "
-                f"run set_stored_password.py --secret-id {pm.secret_id} first"
-            )
-        cfg = ss_config()
-        bundle = use_ca_bundle(cfg["ca_bundle"])
-        if args.verbose:
-            print(f"tls: verifying Secret Server certificate with {bundle}", file=sys.stderr)
-        username, password = get_secret_creds(pm.secret_id, cfg)
-        changed = pm.has_password_changed(password)
-    except Exception as e:
-        # Any failure must exit 2, never fall through to Python's default
-        # exit status 1, which would read as "password changed".
-        print(f"error: {describe(e)}", file=sys.stderr)
-        return EXIT_ERROR
+    state_file = state_file_path()
+    pm_cli.warn_exposed_files(env_file, state_file,
+                              extra=[(audit_log_path(), "audit log")])
+    pm = PasswordManager(load_key(), args.secret_id, state_file=state_file)
+    if not pm.is_initialized():
+        raise RuntimeError(
+            f"no password stored for secret {pm.secret_id}; "
+            f"run set_stored_password.py --secret-id {pm.secret_id} first"
+        )
+    cfg = ss_config()
+    bundle = use_ca_bundle(cfg["ca_bundle"])
+    if args.verbose:
+        print(f"tls: verifying Secret Server certificate with {bundle}", file=sys.stderr)
+    username, password = get_secret_creds(pm.secret_id, cfg)
+    changed = pm.has_password_changed(password)
 
     who = f" (user {username})" if args.verbose else ""
     print(f"secret {pm.secret_id}{who}: ", end="")
@@ -251,6 +275,17 @@ def main(argv=None):
         print(f"error: change accepted but not audited: {problem}", file=sys.stderr)
         return EXIT_ERROR
     return EXIT_ACCEPTED
+
+
+def main(argv=None):
+    """Return EXIT_UNCHANGED, EXIT_CHANGED, EXIT_ACCEPTED, or EXIT_ERROR."""
+    try:
+        return _run(argv)
+    except Exception as e:
+        # Any failure must exit 2, never fall through to Python's default
+        # exit status 1, which would read as "password changed".
+        print(f"error: {describe(e)}", file=sys.stderr)
+        return EXIT_ERROR
 
 
 if __name__ == "__main__":

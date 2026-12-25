@@ -15,6 +15,7 @@ State is a single JSON file holding one entry per secret ID:
 
     {
       "version": 2,
+      "key_check": "<HMAC of a fixed label>",
       "secrets": {
         "<secret id>": {
           "scheme": 2,
@@ -25,7 +26,10 @@ State is a single JSON file holding one entry per secret ID:
     }
 
 ``history`` holds previous fingerprints, oldest first, each stamped with the
-time it was replaced.
+time it was replaced. ``key_check`` identifies the key the file was written
+with, so a wrong key is an error rather than looking like a changed password.
+Files from before it existed gain one the first time a stored password matches
+(which proves the key is right).
 
 Version 1 state files (no ``version``/``scheme`` keys, fingerprints computed
 as ``HMAC(raw key text, password)``) are still read. A legacy entry is
@@ -69,6 +73,10 @@ STATE_VERSION = 2
 SCHEME_LEGACY = 1
 SCHEME_CURRENT = 2
 
+# Fingerprint messages always contain a NUL, so this label can't collide with one.
+KEY_CHECK_LABEL = b"PasswordManager key check"
+FINGERPRINT_RE = re.compile(r"[0-9a-f]{64}")
+
 KEY_HELP = (
     "Generate one with: python3 -c \"import secrets; print(secrets.token_hex(32))\""
 )
@@ -76,6 +84,14 @@ KEY_HELP = (
 
 class StateFileError(Exception):
     """The state file exists but cannot be read or parsed."""
+
+
+class KeyMismatchError(StateFileError):
+    """The state file was written with a different HMAC key."""
+
+
+def _is_fingerprint(value):
+    return isinstance(value, str) and FINGERPRINT_RE.fullmatch(value) is not None
 
 
 class HmacKey(bytes):
@@ -154,7 +170,9 @@ def load_key(env=None):
         finally:
             if fd is not None:
                 os.close(fd)
-        return decode_key(text, source=KEY_FILE_ENV_VAR)
+        # Version 1 fingerprints are keyed with the raw text, so the newline an
+        # editor or echo adds must not become part of it.
+        return decode_key(text.rstrip("\r\n"), source=KEY_FILE_ENV_VAR)
     if not key_text:
         raise ValueError(f"set {KEY_FILE_ENV_VAR} or {KEY_ENV_VAR}. {KEY_HELP}")
     return decode_key(key_text, source=KEY_ENV_VAR)
@@ -244,7 +262,7 @@ class PasswordManager:
         try:
             with open(self.state_file, encoding="utf-8") as f:
                 state = json.load(f)
-        except (OSError, json.JSONDecodeError) as e:
+        except (OSError, ValueError) as e:  # ValueError: bad JSON or bad UTF-8
             raise StateFileError(f"cannot read {self.state_file}: {e}") from e
         if not isinstance(state, dict) or not isinstance(state.get("secrets"), dict):
             raise StateFileError(f"{self.state_file} is not a valid state file")
@@ -254,6 +272,15 @@ class PasswordManager:
                 f"{self.state_file} has state version {version!r}; this code "
                 f"understands up to {STATE_VERSION}"
             )
+        if "key_check" in state:
+            if not _is_fingerprint(state["key_check"]):
+                raise StateFileError(f"{self.state_file} has a malformed key_check")
+            if not hmac.compare_digest(state["key_check"], self._key_check()):
+                raise KeyMismatchError(
+                    f"{self.state_file} was written with a different HMAC key. Restore "
+                    f"the original key or, if you changed it on purpose, move the state "
+                    f"file aside and re-run set_stored_password.py for each secret"
+                )
         return state
 
     def _load(self, state=None):
@@ -271,6 +298,13 @@ class PasswordManager:
             raise StateFileError(
                 f"{self.state_file}: entry for secret {self.secret_id} has "
                 f"unknown fingerprint scheme {scheme!r}"
+            )
+        if "current" not in entry or not (
+            entry["current"] is None or _is_fingerprint(entry["current"])
+        ):
+            raise StateFileError(
+                f"{self.state_file}: entry for secret {self.secret_id} has a missing "
+                f"or malformed current fingerprint"
             )
         entry["scheme"] = scheme
         return entry
@@ -298,6 +332,10 @@ class PasswordManager:
         _fsync_dir(directory)
 
     # -- fingerprints --------------------------------------------------------
+
+    def _key_check(self):
+        """A value identifying the key without revealing it."""
+        return hmac.new(self._key, KEY_CHECK_LABEL, hashlib.sha256).hexdigest()
 
     def fingerprint(self, password):
         """Return the scheme-2 HMAC-SHA256 hex fingerprint of a password."""
@@ -333,12 +371,16 @@ class PasswordManager:
         Returns True if it differed from the current one (the old fingerprint
         moves to history), False if it was already the current password (a
         legacy entry is upgraded to the current scheme in that case).
+
+        The key check value is added if missing, but only to an empty state
+        file or on a match: otherwise nothing shows this is the right key.
         """
         with self._locked():
             state = self._load_all()
             entry = self._load(state)
-            if self._matches(entry, new_password):
-                if entry["scheme"] == SCHEME_CURRENT:
+            matched = self._matches(entry, new_password)
+            if matched:
+                if entry["scheme"] == SCHEME_CURRENT and "key_check" in state:
                     return False
                 changed = False
             else:
@@ -349,6 +391,8 @@ class PasswordManager:
                         "scheme": entry["scheme"],
                         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     })
+            if matched or not state["secrets"]:
+                state["key_check"] = self._key_check()
             entry["current"] = self.fingerprint(new_password)
             entry["scheme"] = SCHEME_CURRENT
             state["secrets"][self.secret_id] = entry
@@ -373,10 +417,12 @@ class PasswordManager:
 
         Raises RuntimeError if no password has been stored for this secret,
         since there is nothing to compare against. If the stored entry uses
-        the legacy scheme and matches, it is upgraded in place; a failure to
-        write the upgrade is logged and does not change the answer.
+        the legacy scheme and matches, it is upgraded in place, and a missing
+        key check value is added; a failure to write either is logged and does
+        not change the answer.
         """
-        entry = self._load()
+        state = self._load_all()
+        entry = self._load(state)
         if entry["current"] is None:
             raise RuntimeError(
                 f"no password stored for secret {self.secret_id}; "
@@ -384,13 +430,13 @@ class PasswordManager:
             )
         if not self._matches(entry, password):
             return True
-        if entry["scheme"] == SCHEME_LEGACY:
+        if entry["scheme"] == SCHEME_LEGACY or "key_check" not in state:
             try:
                 self.set_password(password)
-                log.info("upgraded secret %s to fingerprint scheme %d",
-                         self.secret_id, SCHEME_CURRENT)
+                log.info("upgraded stored state for secret %s", self.secret_id)
             except (OSError, StateFileError) as e:
-                log.warning("could not upgrade secret %s fingerprint: %s", self.secret_id, e)
+                log.warning("could not upgrade stored state for secret %s: %s",
+                            self.secret_id, e)
         return False
 
 

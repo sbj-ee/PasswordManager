@@ -34,7 +34,7 @@ python3 -c "import secrets; print(secrets.token_hex(32))"   # paste into PASSWOR
 
 | Variable | Purpose |
 |----------|---------|
-| `PASSWORD_HMAC_KEY` | Fingerprint key: 64 hex characters, or base64 of at least 32 bytes. Changing it invalidates stored fingerprints |
+| `PASSWORD_HMAC_KEY` | Fingerprint key: 64 hex characters, or base64 of at least 32 bytes. It must match the state file; see [Changing the key](#changing-the-key) |
 | `PM_HMAC_KEY_FILE` | Alternative to `PASSWORD_HMAC_KEY`: path to a file holding the key, which must be `chmod 600` (no group/other access) and not a symlink. Set one or the other, not both |
 | `PM_STATE_FILE` | State file. Optional; defaults to `password_state.json` next to the code |
 | `PM_AUDIT_LOG` | Audit log. Optional; defaults to `audit.log` next to the code |
@@ -134,8 +134,10 @@ rotation still raises an alert.
 
 Certificates are always verified, and `SS_URL`/`SS_API_URL` must be
 `https://` URLs on the same host and port, so the Secret Server token is never
-sent in clear text or to a different host. Redirects from the secret request
-are not followed, and only HTTP 200 is accepted.
+sent in clear text or to a different host. Redirects from the login and
+secret requests are not followed, so neither the Secret Server credentials nor
+the token can be forwarded elsewhere. If login reports a redirect, set `SS_URL`
+to the server's final address.
 
 If Secret Server uses a certificate from an internal CA, save that CA's
 certificate (PEM) and point `SS_CA_BUNDLE` at it. It is applied both to the
@@ -188,6 +190,7 @@ overlapping runs can't lose each other's updates, and are atomic and
 ```json
 {
   "version": 2,
+  "key_check": "<HMAC of a fixed label>",
   "secrets": {
     "12330": {
       "scheme": 2,
@@ -201,6 +204,17 @@ overlapping runs can't lose each other's updates, and are atomic and
 Fingerprints are `HMAC-SHA256(key, secret_id || 0x00 || password)`, so the
 same password under two secrets has unrelated fingerprints, and a fingerprint
 can't be copied from one secret's entry to another's.
+
+### Changing the key
+
+`key_check` identifies the key the state file was written with. If the
+configured key doesn't match, both scripts exit 2 and change nothing, instead
+of reporting every password as changed. To change the key on purpose, move the
+state file aside and re-run `set_stored_password.py` for each secret.
+
+A state file from before `key_check` existed gains one the first time a stored
+password matches. Until then a wrong key still looks like a changed password,
+so after upgrading run one check **without** `--accept`.
 
 ### Upgrading from version 1 state
 
@@ -229,7 +243,7 @@ Upgrade steps:
    (not 1) when a change is accepted; 1 now always means "changed, not
    accepted". See the cron example above.
 6. `chmod 600 .env password_state.json` if the scripts warn.
-7. Run `check_stored_passwd.py` once per secret; the state file is upgraded
+7. Run `check_stored_passwd.py` (without `--accept`) once per secret; the state file is upgraded
    in place.
 
 Keep a copy of `password_state.json` from before the upgrade if you might roll
