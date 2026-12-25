@@ -1,0 +1,4 @@
+# Direct dependencies. requirements.txt is generated from this; see README.
+python-dotenv==1.2.4
+python-tss-sdk==2.0.1
+requests==2.34.2

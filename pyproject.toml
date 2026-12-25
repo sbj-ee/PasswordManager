@@ -1,0 +1,15 @@
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "I"]
+
+[tool.mypy]
+files = ["PasswordManager.py", "pm_cli.py", "check_stored_passwd.py", "set_stored_password.py"]
+python_version = "3.12"
+check_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = "delinea.*"
+ignore_missing_imports = true
