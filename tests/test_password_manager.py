@@ -11,6 +11,7 @@ import PasswordManager as module
 from PasswordManager import (
     KEY_ENV_VAR,
     KEY_FILE_ENV_VAR,
+    KeyMismatchError,
     PasswordManager,
     StateFileError,
     audit_event,
@@ -507,3 +508,71 @@ def test_audit_event_refuses_symlink(tmp_path):
 def test_current_user_falls_back_to_uid(mocker):
     mocker.patch.object(module.getpass, "getuser", side_effect=OSError("no user"))
     assert module._current_user() == str(os.getuid())
+
+
+# -- key check value -------------------------------------------------------------
+
+WRONG_KEY = b"w" * 32
+
+
+def drop_key_check(state_file):
+    """Make the file look like it was written before key_check existed."""
+    state = json.load(open(state_file))
+    del state["key_check"]
+    with open(state_file, "w") as f:
+        json.dump(state, f)
+
+
+def test_wrong_key_is_an_error_and_changes_nothing(pm, state_file):
+    pm.set_password("a")
+    before = open(state_file).read()
+    wrong = PasswordManager(WRONG_KEY, SID, state_file=state_file)
+    for call in (wrong.is_initialized, lambda: wrong.has_password_changed("a"),
+                 lambda: wrong.set_password("a")):
+        with pytest.raises(KeyMismatchError, match="different HMAC key"):
+            call()
+    assert open(state_file).read() == before
+
+
+def test_key_check_added_on_first_match(pm, state_file):
+    pm.set_password("a")
+    drop_key_check(state_file)
+    assert pm.has_password_changed("b") is True
+    assert "key_check" not in json.load(open(state_file))
+    assert pm.has_password_changed("a") is False
+    assert json.load(open(state_file))["key_check"] == pm._key_check()
+    assert pm.get_password_history() == []
+
+
+def test_key_check_not_added_by_an_unproven_key(pm, state_file):
+    pm.set_password("a")
+    drop_key_check(state_file)
+    PasswordManager(WRONG_KEY, SID, state_file=state_file).set_password("a")
+    assert "key_check" not in json.load(open(state_file))
+
+
+# -- malformed state and key files -----------------------------------------------
+
+
+@pytest.mark.parametrize("content", [
+    b'{"version": 2, "secrets": {"100": {"history": []}}}',
+    b'{"version": 2, "secrets": {"100": {"current": 5, "history": []}}}',
+    b'{"version": 2, "secrets": {"100": {"current": "xyz", "history": []}}}',
+    b'{"version": 2, "key_check": null, "secrets": {}}',
+    b"\xff\xfe",
+])
+def test_malformed_state_raises_state_file_error(pm, state_file, content):
+    with open(state_file, "wb") as f:
+        f.write(content)
+    with pytest.raises(StateFileError):
+        pm.set_password("a")
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_v1_entry_matches_with_key_moved_to_a_file(state_file, tmp_path, newline):
+    write_v1_state(state_file, HEX_KEY, {SID: "old-pw"})
+    path = tmp_path / "hmac.key"
+    path.write_bytes((HEX_KEY + newline).encode())
+    path.chmod(0o600)
+    pm = PasswordManager(load_key({KEY_FILE_ENV_VAR: str(path)}), SID, state_file=state_file)
+    assert pm.has_password_changed("old-pw") is False

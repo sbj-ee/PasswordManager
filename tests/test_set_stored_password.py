@@ -1,6 +1,7 @@
 import json
 import os
 import runpy
+import sys
 
 import pytest
 
@@ -155,3 +156,27 @@ def test_script_entry_point(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         runpy.run_path(setpw.__file__, run_name="__main__")
     assert exc.value.code == 2
+
+
+def test_malformed_entry_exits_2(env, mocker, capsys, tmp_path):
+    (tmp_path / "state.json").write_text(
+        json.dumps({"version": 2, "secrets": {SID: {"history": []}}}))
+    answers(mocker, "pw", "pw")
+    assert setpw.main(["--secret-id", SID]) == setpw.EXIT_ERROR
+    assert "malformed" in capsys.readouterr().err
+
+
+def test_unreadable_env_file_exits_2(env, mocker, capsys):
+    mocker.patch.object(setpw, "load_dotenv", side_effect=PermissionError(13, "denied"))
+    assert setpw.main(["--secret-id", SID]) == setpw.EXIT_ERROR
+    assert "denied" in capsys.readouterr().err
+
+
+def test_missing_dependency_exits_2(monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "dotenv", None)
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(setpw.__file__, run_name="__main__")
+    assert exc.value.code == 2
+    assert "virtual environment" in capsys.readouterr().err
+    with pytest.raises(ImportError):
+        runpy.run_path(setpw.__file__, run_name="imported")

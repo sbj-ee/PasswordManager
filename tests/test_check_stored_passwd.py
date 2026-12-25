@@ -1,7 +1,10 @@
+import http.server
 import json
 import os
 import runpy
 import stat
+import sys
+import threading
 
 import pytest
 import requests
@@ -257,7 +260,7 @@ class FakeResponse:
 
 @pytest.fixture
 def authorizer(mocker):
-    auth = mocker.patch.object(check, "DomainPasswordGrantAuthorizer").return_value
+    auth = mocker.patch.object(check, "NoRedirectAuthorizer").return_value
     auth.headers.return_value = {"Authorization": "Bearer t"}
     return auth
 
@@ -377,7 +380,7 @@ def test_ss_url_explicit_default_port_is_same_host():
 def test_http_ss_url_exits_2_before_login(env, monkeypatch, mocker, capsys):
     env().set_password("current")
     monkeypatch.setenv("SS_URL", "http://ss.example.com/SecretServer")
-    auth = mocker.patch.object(check, "DomainPasswordGrantAuthorizer")
+    auth = mocker.patch.object(check, "NoRedirectAuthorizer")
     assert check.main(["--secret-id", SID]) == check.EXIT_ERROR
     assert "https://" in capsys.readouterr().err
     auth.assert_not_called()
@@ -562,3 +565,109 @@ def test_script_entry_point(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         runpy.run_path(check.__file__, run_name="__main__")
     assert exc.value.code == 2
+
+
+# -- login never follows redirects -----------------------------------------------
+
+
+@pytest.fixture
+def http_server():
+    """Factory for local servers answering every POST; returns (url, bodies received)."""
+    servers = []
+
+    def start(status, body=b"", location=None):
+        received = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                received.append(self.rfile.read(int(self.headers["Content-Length"])))
+                self.send_response(status)
+                if location:
+                    self.send_header("Location", location)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        servers.append(server)
+        return f"http://127.0.0.1:{server.server_port}/", received
+
+    yield start
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+
+
+GRANT = {"username": "svc", "password": "pw"}  # pragma: allowlist secret
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_login_does_not_follow_redirects(http_server, status):
+    other_url, other_received = http_server(200, b'{"access_token": "t"}')
+    url, received = http_server(status, location=other_url)
+    with pytest.raises(SecretServerError) as exc:
+        check.NoRedirectAuthorizer.get_access_grant(url, GRANT)
+    assert "redirect" in check.describe(exc.value)
+    assert len(received) == 1
+    assert other_received == []
+
+
+def test_login_returns_the_grant(http_server):
+    url, received = http_server(200, b'{"access_token": "t"}')
+    assert check.NoRedirectAuthorizer.get_access_grant(url, GRANT) == {"access_token": "t"}
+    assert received == [b"username=svc&password=pw"]
+
+
+def test_login_non_json(http_server):
+    url, _ = http_server(200, b"<html>")
+    with pytest.raises(SecretServerError) as exc:
+        check.NoRedirectAuthorizer.get_access_grant(url, GRANT)
+    assert "non-JSON" in check.describe(exc.value)
+
+
+def test_sdk_login_uses_the_override(mocker):
+    # Guards against an SDK update that stops calling get_access_grant.
+    mocker.patch.object(check.NoRedirectAuthorizer, "_validate_health_endpoint",
+                        return_value=True)
+    grant = mocker.patch.object(check.NoRedirectAuthorizer, "get_access_grant",
+                                return_value={"access_token": "t", "expires_in": 60})
+    auth = check.NoRedirectAuthorizer("https://ss.example.com", "svc", "CORP", "pw")
+    assert auth.headers() == {"Authorization": "Bearer t"}
+    grant.assert_called_once()
+
+
+# -- failures outside the check itself still exit 2 ------------------------------
+
+
+def test_wrong_key_with_accept_exits_2(env, monkeypatch, mocker, capsys):
+    env().set_password("current")
+    monkeypatch.setenv(KEY_ENV_VAR, "1e" * 32)
+    creds = fake_secret(mocker)
+    assert check.main(["--secret-id", SID, "--accept"]) == check.EXIT_ERROR
+    assert "different HMAC key" in capsys.readouterr().err
+    creds.assert_not_called()
+    assert env().has_password_changed("current") is False
+
+
+def test_unreadable_env_file_exits_2(env, mocker, capsys):
+    mocker.patch.object(check, "load_dotenv", side_effect=PermissionError(13, "denied"))
+    assert check.main(["--secret-id", SID]) == check.EXIT_ERROR
+    assert "denied" in capsys.readouterr().err
+
+
+def test_huge_secret_id_exits_2(env):
+    assert check.main(["--secret-id", "9" * 5000]) == check.EXIT_ERROR
+
+
+def test_missing_dependency_exits_2(monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "dotenv", None)
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(check.__file__, run_name="__main__")
+    assert exc.value.code == 2
+    assert "virtual environment" in capsys.readouterr().err
+    with pytest.raises(ImportError):
+        runpy.run_path(check.__file__, run_name="imported")

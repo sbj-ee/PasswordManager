@@ -14,12 +14,12 @@ SECRET_ID_RE = re.compile(r"[0-9]+")
 def secret_id(value):
     """argparse type: a Secret Server secret ID, digits only (ASCII 0-9).
 
-    Normalised through int() so "012" and "12" are the same secret.
+    Leading zeros are dropped so "012" and "12" are the same secret.
     """
     value = (value or "").strip()
     if not SECRET_ID_RE.fullmatch(value):
         raise argparse.ArgumentTypeError("secret ID must be a number (digits 0-9 only)")
-    return str(int(value))
+    return value.lstrip("0") or "0"
 
 
 def add_secret_id_argument(parser):
